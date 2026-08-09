@@ -4,7 +4,9 @@
 
 ![geowiki 3.2.0 与 v4 检索运行时](SYSTEM_ARCHITECTURE_DIAGRAM.svg)
 
-本文同时区分“已部署生产”和“本地候选”。应用版本为`3.2.0`，已部署的私有/云端生产知识与检索运行时仍为`v4-hybrid-fixed20-p1fix-t094-v1`；已通过独立本地验收的复测候选为`v4-hybrid-fixed20-structure-t096-v1`，Manifest SHA-256为`60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`。当前T096工作树已修改T094导入闭包内的源码，不能直接重部署T094；回滚到T094必须使用T096部署前创建的完整`BACKUP_ID`，或独立冻结并通过哈希验证的T094发布包。T096尚未获得Git整理、云端激活、服务重启或部署授权。v3仅保留为更早的灾难恢复资产；当前两套v4运行时都不使用ANN或知识图谱。
+本文同时区分“已部署生产”和“本地候选”。应用版本为`3.2.0`，已部署的私有/云端生产知识与检索运行时仍为`v4-hybrid-fixed20-p1fix-t094-v1`；已通过独立本地验收的复测候选为`v4-hybrid-fixed20-structure-t096-v1`，Manifest SHA-256为`60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`。当前T096工作树已修改T094导入闭包内的源码，不能直接重部署T094；回滚到T094必须使用T096部署前创建的完整`BACKUP_ID`，或独立冻结并通过哈希验证的T094发布包。T096公开Git边界已在本地提交`8ef6afab389c7b4c70943532bfc5fed2cb71e4e1`完成首轮冻结，但该提交尚未推送；本轮发布门禁补强仍是未提交本地修改，云端激活、服务重启和部署均未获授权。v3仅保留为更早的灾难恢复资产；当前两套v4运行时都不使用ANN或知识图谱。
+
+发布身份分成三层：私有Runtime Manifest绑定知识资产和63文件Python导入闭包；外部部署审批v2再绑定完整Git commit、全部Git跟踪生产文件的规范化path+字节SHA-256 bundle，以及私有线上验收用例规范的SHA-256；线上验收通过后，离线且不可覆盖的`<deployment_id>.accepted.json` sidecar再绑定原pending部署记录、bundle、回滚Manifest、审批、用例套件、报告和request/trace审计。三层共同防止部署脚本、前端、依赖、验收问题集或其他非闭包对象绕过审批。切换前的远端门禁在服务仍运行时，以公开冻结的T094 Manifest/closure/corpus哈希验证健康身份、全资产和源码闭包，并创建含代码、`.env`、systemd、虚拟环境、完整旧Runtime资产及一致SQLite快照的自包含回滚包。远端还会拒绝bundle之外的旧源码；预检查只容许规范PEP 3147缓存，同步后删除全部生产缓存，将代码和`.venv`密封为root只读，仅允许服务写`data/`，再执行完整逐字节与依赖身份复核。不会用危险的递归`--delete`掩盖残留。只有包内文件、tar和SQLite均验证且磁盘余量满足时才允许停服；此后ERR、INT、TERM、HUP或未完成EXIT均进入一次性自动回滚并始终清理SSH ControlMaster。切换后的基础门禁沿实际`POST /api/evidence`路由验证Evidence 1.1 OpenAPI，但状态仍为`cutover_complete_pending_online_acceptance`；经审批哈希绑定的真实问题、配额和request/trace验证通过前不能标记“已发布”，离线sidecar生成后也不改写原pending记录。
 
 示意图强调组件边界，综合研究分支的连线是逻辑摘要；实际浏览器路由在知识库检索前完成。直接查证进入 v4 fixed-20 检索，综合研究则先持久化异步任务再执行受控的逐文件检索。
 
@@ -125,7 +127,7 @@ original / governed lexical and semantic query routes
 
 本地T096候选的检索算法不变，复用T095的20,676个内容单元、24,174个检索行、23,256个可检索行、23,256行FTS、23,256×1,024向量和297个受治理结构节点。T096仍执行精确余弦，不引入ANN或知识图谱；本轮改变的是Evidence边界和运行源码闭包。当前不可变本地验收身份由Git忽略的最终Manifest `60086652...c015236`及验收记录确定，绑定63文件import closure `4344cd06...ef7578`；连续两次Manifest重放字节一致。进入闭包的源码发生变化后，该Manifest/closure哈希立即失效，不能继续被文档或部署配置引用。
 
-T096没有继承T095的历史结论，而是在最终完整导入闭包下重新通过420/420扩展测试、400/400生产基线核心测试、默认零覆盖启动和40/40正式量化。量化覆盖70/70必需目标，错误标准替代0%，6.5.3精确定位10/10，C.1—C.15完整/唯一/顺序各10/10，配额40/40；禁联网固定回归的P95墙钟191.073 ms、`knowledge_ms` 162.366 ms。这组本地数值不代表包含外部模型或查询Embedding调用的云端端到端性能，也不构成部署授权。
+T096没有继承T095的历史结论。发布门禁加固开始前，任务书绑定的候选基线曾在最终完整导入闭包下重新通过420/420扩展测试、401/401生产基线核心测试、默认零覆盖启动和40/40正式量化；当时量化覆盖70/70必需目标，错误标准替代0%，受控精确条款定位10/10，受控单文档结构完整性、唯一性和顺序各10/10，配额40/40，禁联网固定回归的P95墙钟175.349 ms、`knowledge_ms` 155.858 ms。随后新增的发布审批、备份、线上验收和生产审计导出门禁扩大了测试内容，因此420/401只能作为历史基线，不是当前未提交工作树或下一发布提交的最终计数。最终发布提交形成后必须重新冻结模块清单并实测，不得预填或沿用尚未运行的数字。真实问题及其标准/证据映射不进入公开源码或文档，公开记录只保留私有验收套件摘要和聚合指标。历史数值不代表云端状态或包含外部模型、查询Embedding调用的线上端到端性能，也不构成部署授权。
 
 结构保留只补充同一表格、明确编号条款族或受控章节中的必要证据。父级导航节点不可直接引用，最终答案仍必须落到可引用的叶节点、条款、表格行或官方来源记录。用户明确给出已核验标准号和条款号时，内部使用成对`standard_no + clause_no`精确路由，绕过Embedding、FTS、RRF和MMR；缺少精确leaf时返回`snapshot_clause_absent`，不得用父条款或其他标准泛化替代。
 
@@ -222,9 +224,11 @@ OCR 用于图片型 PDF、扫描件、官方视觉预览和复杂表格，只作
 - Redis：限流；
 - 应用目录：`/opt/geowiki`。
 
-v4 代码或运行时更新只允许使用带显式profile的安全模板。`bash scripts/deploy_v4_cloud.sh preflight t096`只做本地资产/闭包验证，不读取`.cloud.env`、不连接服务器也不改变部署状态；生产切换必须另行获得授权，并使用`deploy t096 --confirm-t096-production-cutover --approval-file <path>`。不可变Manifest不承载事后审批；独立审批记录以`runtime_manifest_sha256`绑定已验收身份，并明确部署、云端激活和服务重启三项动作及有效期。审批文件不得进入Git，脚本在读取云凭据前验证，部署记录只保留其SHA-256。该流程保留远端 `.env` 和应用数据库，先建立时间戳回滚点，再同步Git跟踪代码和显式哈希资产，远端预加载通过后依次重启知识服务和公共API；失败时恢复代码、环境和旧corpus。当前GeoWiki云端Python为3.10，`src/sitecustomize.py`只补齐该版本缺少的标准库`enum.StrEnum`。
+v4 代码或运行时更新只允许使用带显式profile的安全模板。`bash scripts/deploy_v4_cloud.sh preflight t096`只做本地资产/闭包验证，不读取`.cloud.env`、不连接服务器也不改变部署状态；生产切换必须另行获得授权，并使用`deploy t096 --confirm-t096-production-cutover --approval-file <path>`。不可变Manifest不承载事后审批；独立审批记录以`runtime_manifest_sha256`绑定已验收身份，并明确部署、云端激活和服务重启三项动作及有效期。审批前的远端依赖摘要只能通过另行授权的只读`inspect-dependencies t096 --confirm-read-only-remote-inspection`取得；它只输出规范摘要。审批同时绑定该摘要，正式切换禁止联网安装依赖，并在备份前、代码/`.venv`密封后和启服前复核现有venv。审批文件不得进入Git，脚本在读取云凭据前验证，并在停服前和启服前重复验证相同审批记录；部署记录只保留其SHA-256。第一次远端切换操作以root原子取得全局锁并永久消费审批。显式回滚还必须提供独立保存的部署记录SHA-256，并从原发布的clean checkout运行；原commit、bundle、审批、回滚Manifest与关键helper身份在取锁前、取锁后及停服前重复绑定核对。该流程在回滚包内保留旧`.env`，现场激活和恢复均用no-follow稳定读取、`O_EXCL`临时文件和原子替换，最终权限为`root:kuangbiao 0640`。停服后和公共API启服前对应用库、候选库生成并比较确定性的schema/typed-row逻辑身份，允许变化白名单为空。远端预加载通过后依次重启知识服务和公共API；失败时恢复代码、环境和旧corpus。发布后先形成不可变pending部署记录；线上套件和trace核验通过后，`validate_t096_online_acceptance.py --promote-deployment-record`完全离线创建不可覆盖的accepted sidecar，原pending记录永久不变。当前GeoWiki云端Python为3.10，`src/sitecustomize.py`只补齐该版本缺少的标准库`enum.StrEnum`。
 
-本文件中的T096是已通过本地验收的候选，不代表发布授权，也未部署。T094仍是私有/云端生产身份，但不是当前T096工作树中可直接操作的回滚profile：当前源码与T094固定导入闭包不相容，`preflight t094`应当失败，不能绕过校验执行`deploy t094`。真实回滚只能通过T096部署前创建并验证的完整`rollback BACKUP_ID`恢复，或改用独立冻结、哈希验证的T094发布代码包。T096公开Git边界已按`docs/T096_PUBLIC_RELEASE_BOUNDARY.md`选择性整理，运行闭包文件全部被Git跟踪且`preflight t096`通过；私有/实验文件仍未暂存。部署命令还要求Git跟踪的生产范围相对HEAD和索引均无修改。只有另行批准提交、发布和云端动作并通过发布前回归后，才可把本地候选复制到云端；在此之前不得将T096数量解释为线上实时状态。
+线上验收采用固定的六阶段状态机：`validate-only → begin → 唯一execute → finish → finalize → promote`。`begin/finish`必须从已批准bundle内的`/opt/geowiki/scripts/export_t096_production_audit.py`运行，部署记录与bundle companion固定为`/opt/geowiki/data/deployments/<deployment_id>.*`，不能从任意工作副本或改名路径执行。`begin`在唯一网络执行前固定日志前缀、候选/补库状态及正式Runtime状态；`finish`只接受外部保存的部署记录、window和pending report SHA-256，随后生成Trace Audit v2及usage/retrieval/state三份脱敏导出。正式Runtime状态不是单一corpus文件哈希，而是对Manifest声明的全部正式资产逐文件验证后的聚合身份，corpus另行独立校验。`finalize/promote`不联网，promotion还必须接收外部保存的原pending部署记录SHA-256和accepted report SHA-256，并只在固定路径原子创建`<deployment_id>.accepted.json`。如果生产导出器、权威日志、固定路径、外部SHA锚或任一Manifest资产不可验证，验收即阻塞；人工填写trace、根据客户端响应反推或重放问题都不能替代该证据链。
+
+本文件中的T096是已通过本地验收的候选，不代表发布授权，也未部署。T094仍是私有/云端生产身份，但不是当前T096工作树中可直接操作的回滚profile：当前源码与T094固定导入闭包不相容，`preflight t094`应当失败，不能绕过校验执行`deploy t094`。真实回滚只能通过T096部署前创建并验证的完整`rollback BACKUP_ID --deployment-record-sha256 SHA256`恢复，或改用独立冻结、哈希验证的T094发布代码包。T096公开Git边界首轮冻结时，运行闭包文件全部被Git跟踪且`preflight t096`通过；本轮仍未提交的发布门禁补强必须在新的发布提交形成后重跑preflight和完整回归，不能沿用首轮结果。私有/实验文件仍保持在公开边界之外。部署命令还要求Git跟踪的生产范围相对HEAD和索引均无修改。只有另行批准提交、发布和云端动作并通过发布前回归后，才可把本地候选复制到云端；在此之前不得将T096数量解释为线上实时状态。
 
 `scripts/sync_cloud.sh` 是旧 v3 bootstrap，可能恢复 v3 数据、ANN 和旧环境，不得用于当前 v4 的日常部署。
 

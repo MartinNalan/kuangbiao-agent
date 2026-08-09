@@ -64,6 +64,54 @@ This authenticated endpoint is the public evidence boundary for downstream agent
 
 This worktree implements public Evidence **schema version `1.1`**. FastAPI generates `/openapi.json` from the live Pydantic models; this repository does not maintain a second static OpenAPI file. T096 is a locally accepted post-retest candidate (Manifest SHA-256 `60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`) and has not replaced the cloud service. Callers must inspect the target instance's live OpenAPI, response `schema_version`, and `knowledge_snapshot` before assuming that an endpoint supports this contract. T094 remains the deployed private/cloud production identity, but it is not directly redeployable from this T096 worktree; restoring it requires the verified pre-cutover `BACKUP_ID` or an independently frozen and hash-verified T094 release package.
 
+Deployment OpenAPI inspection is only the first post-restart gate. The guarded
+T096 workflow first proves that the actual `POST /api/evidence` request and
+HTTP-200 response reference `EvidenceRequest` and `EvidenceBundleResponse`;
+unused component schemas cannot satisfy the gate. It then requires Evidence
+1.1's minimum `KnowledgeSnapshot` fields and
+required `request_id`/`trace_id` fields before recording
+`cutover_complete_pending_online_acceptance`. That state is deliberately not
+an API acceptance claim: a separately authorized, Git-ignored fixture must
+still exercise governed positive/negative questions, quota and bidirectional
+request/trace audit. Until that private online suite passes, downstream agents
+must not treat a deployment record or application health response as proof
+that the live Evidence endpoint is accepted. The external deployment approval
+binds the SHA-256 of that private case specification; the deployment record
+retains only the digest, not the question or expected-evidence text.
+The same external approval also binds a normalized digest of the existing
+remote Python environment. That digest is obtained only through a separately
+authorized, read-only `inspect-dependencies t096` operation which emits no
+package list or host path. Cutover never installs packages; it verifies the
+same dependency digest before backup, after code synchronization and before
+service enablement. The first remote cutover operation consumes the approval
+under a global deployment lock, so a failed retry requires a new approval.
+
+The private online suite uses a production-side, standard-library-only audit
+exporter; it does not infer server state from the Evidence response. The
+exporter opens an immutable audit window before the suite's only network
+execution, then closes that same externally hash-anchored window after the
+pending report exists. Trace Audit v2 binds the deployment record, canonical
+production bundle, exact exporter bytes, window and usage/retrieval/state
+exports. It separately proves the frozen corpus and the aggregate identity of
+every artifact in the T096 Runtime Manifest, while correlating each
+`request_id`/`trace_id` with the quota ledger. Missing, replaced, truncated or
+out-of-window sources fail closed. The production units pin the mutable audit
+paths after `EnvironmentFile`, so a private `.env` override cannot make the
+service write one state file while the exporter reads another.
+
+Passing the private suite does not rewrite the original pending deployment
+record. An offline, zero-network promotion command creates the fixed
+`<deployment_id>.accepted.json` sidecar with exclusive `0600` creation. That
+sidecar binds the SHA-256 of the pending record, its production-bundle companion,
+backup Manifest, external approval, approved case specification, pending and
+accepted reports, trace audit, and the request/trace correlation summary.
+Downstream agents must verify both the immutable pending record and this
+sidecar before treating the Evidence 1.1 endpoint as accepted. The complete
+`--promote-deployment-record` command and its required
+`--expected-deployment-record-sha256` /
+`--expected-accepted-report-sha256` external anchors are documented in
+`deploy/README.md`.
+
 ### Request
 
 The public request accepts:
@@ -76,24 +124,28 @@ The public request accepts:
 - `filters.authority_refs`: at most 50 explicit `{standard_no, clause_no}` pairs;
 - `filters.clause_ranges`: at most eight `{standard_no, start_clause, end_clause}` ranges. Each range must be ascending, stay under one direct parent, and contain no more than 50 leaves; the complete expanded request is also capped at 50 paired references.
 
-Document numbers and clause numbers are normalized before retrieval, but independent standard and clause lists are never combined as a Cartesian product. `authority_refs` is the canonical exact form. A clause range expands only into paired leaves under its own standard. The exact leaf must exist in the bound snapshot; a parent such as `6.5` is not accepted as a substitute for `6.5.3`.
+Document numbers and clause numbers are normalized before retrieval, but independent standard and clause lists are never combined as a Cartesian product. `authority_refs` is the canonical exact form. A clause range expands only into paired leaves under its own standard. The exact leaf must exist in the bound snapshot; a parent such as `1.2` is not accepted as a substitute for `1.2.3`.
 
 Public filters are hard scope, not ranking hints. If they contradict a standard or clause explicitly written in `question`, the service returns HTTP 409 with `detail.code=AUTHORITY_SCOPE_CONFLICT`; it does not silently replace either scope. `applied_filters` reports the normalized scope that actually reached preflight and retrieval, including whether exact authority routing was active. Unknown top-level or nested fields return HTTP 422. Proposed fields from older guides, including `requirements`, `evidence_slots`, and a loose `clause_no` filter, are not implemented and are therefore rejected.
+
+Every `SYN/T` identifier and its accompanying document, clause, question and
+quotation in this specification is a synthetic public-contract placeholder. It
+does not assert corpus coverage and does not reproduce a private acceptance case.
 
 Request:
 
 ```json
 {
-  "question": "请依据DZ/T 0205-2020第F.1条核对金矿基本工程间距。",
+  "question": "请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。",
   "session_id": "optional-correlation-id",
   "filters": {
     "domain": "mineral_resources",
     "document_types": ["standard"],
-    "standard_numbers": ["DZ/T 0205-2020"],
+    "standard_numbers": ["SYN/T 9001-2099"],
     "authority_refs": [
       {
-        "standard_no": "DZ/T 0205-2020",
-        "clause_no": "F.1"
+        "standard_no": "SYN/T 9001-2099",
+        "clause_no": "1.2.3"
       }
     ]
   }
@@ -108,8 +160,8 @@ Ready response:
   "request_id": "req_xxx",
   "trace_id": "trace_xxx",
   "session_id": "session-id",
-  "question": "请依据DZ/T 0205-2020第F.1条核对金矿基本工程间距。",
-  "retrieval_question": "请依据DZ/T 0205-2020第F.1条核对金矿基本工程间距。",
+  "question": "请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。",
+  "retrieval_question": "请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。",
   "status": "ready",
   "answerable": true,
   "sources": [
@@ -119,13 +171,13 @@ Ready response:
       "retrieval_unit_id": "stable-retrieval-unit-id",
       "content_unit_ids": ["stable-content-unit-id"],
       "chunk_id": null,
-      "title": "文件名称",
-      "standard_no": "DZ/T 0205-2020",
-      "chapter": "F.1",
-      "page": 26,
-      "page_end": 26,
-      "section_path": "附录F/F.1",
-      "quote": "经证据审查保留的必要原文片段",
+      "title": "合成规范甲",
+      "standard_no": "SYN/T 9001-2099",
+      "chapter": "1.2.3",
+      "page": 1,
+      "page_end": 1,
+      "section_path": "第1章/1.2.3",
+      "quote": "1.2.3 合成直接证据，仅用于公开合同示例。",
       "retrieval_routes": ["full_text", "vector"],
       "source_type": "local_kb",
       "text_access": "ocr_text",
@@ -143,8 +195,8 @@ Ready response:
       "status": "covered",
       "required_refs": [
         {
-          "standard_no": "DZ/T 0205-2020",
-          "clause_no": "F.1"
+          "standard_no": "SYN/T 9001-2099",
+          "clause_no": "1.2.3"
         }
       ],
       "covered_source_indices": [1],
@@ -188,11 +240,11 @@ Ready response:
   "applied_filters": {
     "domain": "mineral_resources",
     "document_types": ["standard"],
-    "standard_numbers": ["DZ/T0205-2020"],
+    "standard_numbers": ["SYN/T9001-2099"],
     "authority_refs": [
       {
-        "standard_no": "DZ/T0205-2020",
-        "clause_no": "F.1"
+        "standard_no": "SYN/T9001-2099",
+        "clause_no": "1.2.3"
       }
     ],
     "clause_ranges": [],
@@ -297,7 +349,7 @@ A question that explicitly identifies one governed standard and one appendix or 
 
 ```json
 {
-  "question": "请依据 DZ/T 0033-2020 附录C，完整列出勘探报告C.1—C.15的章节编号和名称"
+  "question": "请依据 SYN/T 9002-2099 附录X，完整列出X.1—X.3的合成章节编号和名称"
 }
 ```
 
@@ -309,8 +361,8 @@ For a structure request, `document_structure` contains:
 | --- | --- |
 | `document_id` | The single governed document from which the subtree was enumerated. |
 | `standard_no` | The verified standard number for that document. |
-| `parent` | The requested appendix or section parent, such as `附录C`. |
-| `expected_range` | The manifest-declared direct-child range, such as `C.1—C.15`. |
+| `parent` | The requested appendix or section parent, such as `附录X`. |
+| `expected_range` | The manifest-declared direct-child range, such as `X.1—X.3`. |
 | `complete` | `true` only when every expected heading is present exactly once, in source order, mapped to a source unit, and no unresolved structure anomaly remains. |
 | `items` | Direct children in source order. Each item has `node_id`, structure `unit_id`, `content_unit_ids`, `clause_no`, `title`, `parent_clause_no`, `level`, one-based `order`, nullable positive `page`, and `node_role`. |
 | `anomalies` | Structured missing, duplicate, ordering, scope, mapping, or governance anomalies. Empty when `complete=true`. |
@@ -319,7 +371,7 @@ The `unit_id` inside a structure item is the source content-unit locator for tha
 
 A complete structure package can be `ready` only when `complete=true`, every returned structure source passes the direct-evidence invariant, and the normal Evidence target/snapshot gates also pass. `complete=false` returns `answerable=false` with `structure_incomplete`, or `governance_blocked` when document governance is the cause. A mismatched standard or parent never falls back to a known outline.
 
-The local T096 candidate reuses the verified T095 single-document structure assets for `DZ/T 0033-2020`, including `附录C` C.1—C.15, while binding the repaired Evidence boundary to a new complete import closure. Its authoritative local-acceptance identity is the final Git-ignored T096 Manifest `60086652...c015236` and acceptance record; a changing worktree must not reuse that identity after any bound source changes. The selectively curated public Git boundary now passes `preflight t096`, but `local_shadow_ready` still does not mean T096 has replaced the deployed T094 runtime or authorize a push/deployment. The contract is intentionally not a bulk corpus-export interface: callers cannot enumerate arbitrary documents, cross-document trees, raw pages, or unrestricted full text through this field.
+The local T096 candidate reuses one verified T095 single-document structure asset while binding the repaired Evidence boundary to a new complete import closure. The real standard, parent and expected child range live only in the private Manifest and acceptance suite; `SYN/T 9002-2099` and `X.1—X.3` above are public contract examples, not corpus identities. The authoritative local-acceptance identity is the final Git-ignored T096 Manifest `60086652...c015236` and acceptance record; a changing worktree must not reuse that identity after any bound source changes. The first selectively curated public Git boundary passed `preflight t096`; the current release-gate worktree must form a new clean commit and pass it again before it can be approved. Neither result means T096 has replaced the deployed T094 runtime or authorizes a push/deployment. The contract is intentionally not a bulk corpus-export interface: callers cannot enumerate arbitrary documents, cross-document trees, raw pages, or unrestricted full text through this field.
 
 ### Source locator compatibility and auditability
 
@@ -428,7 +480,7 @@ Authorization: Bearer your-api-key
 
 ```json
 {
-  "question": "哪个标准规定了金矿基本工程间距？",
+  "question": "请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。",
   "session_id": "optional-session-id",
   "filters": {
     "domain": "mineral_resources",
@@ -456,18 +508,18 @@ Authorization: Bearer your-api-key
       "unit_id": "stable-retrieval-unit-id",
       "retrieval_unit_id": "stable-retrieval-unit-id",
       "content_unit_ids": ["stable-content-unit-id"],
-      "title": "文件名称",
-      "standard_no": "GB/T 17766-2020",
-      "chapter": "章节或条款号",
-      "section_path": "章节路径",
-      "page": 12,
-      "quote": "相关原文片段",
+      "title": "合成规范甲",
+      "standard_no": "SYN/T 9001-2099",
+      "chapter": "1.2.3",
+      "section_path": "第1章/1.2.3",
+      "page": 1,
+      "quote": "1.2.3 合成直接证据，仅用于公开合同示例。",
       "score": 0.92,
       "source_type": "official_fulltext",
       "text_access": "pdf_text",
       "validation_status": "approved_for_service",
       "effective_status": "current",
-      "url": "https://example.com/source"
+      "url": "https://example.invalid/synthetic-source"
     }
   ],
   "retrieval": {
@@ -503,8 +555,8 @@ Authorization: Bearer your-api-key
   "confidence": "medium",
   "query_classification": {
     "version": "1.0",
-    "primary_intent": "numeric_table_lookup",
-    "output_shape": "structured_table"
+    "primary_intent": "clause_lookup",
+    "output_shape": "clause_answer"
   },
   "quota": {
     "date": "2026-07-11",
@@ -654,7 +706,7 @@ Content-Type: application/json
 
 ```json
 {
-  "question": "不同矿种规范对矿体无限外推所依据的间距有哪些代表性差异？",
+  "question": "请比较SYN/T 9001-2099与SYN/T 9002-2099对合成审查步骤的示例差异。",
   "session_id": "optional-conversation-id",
   "source_request_id": "optional-basic-request-id"
 }
@@ -718,9 +770,9 @@ Only one active deep task is allowed per user. An additional creation request re
 {
   "session_id": "session-id",
   "rating": "unsatisfied",
-  "question": "关于矿体外推所依据的距离，是否存在不同标准规定不一致的情况？",
+  "question": "请比较SYN/T 9001-2099与SYN/T 9002-2099对合成审查步骤的示例差异。",
   "reason": "answer_too_vague",
-  "comment": "需要明确列出不同标准采用的距离基准"
+  "comment": "需要明确列出两份合成文件的示例差异"
 }
 ```
 
@@ -765,8 +817,8 @@ Authentication is the same as `/api/ask`.
 ### Request Query
 
 ```text
-q=方解石
-standard_no=DZ/T 0321-2018
+q=合成规范
+standard_no=SYN/T 9001-2099
 status=current
 text_access=ocr_text
 page=1
@@ -780,16 +832,16 @@ page_size=20
   "items": [
     {
       "document_id": "doc-001",
-      "title": "方解石矿地质勘查规范",
-      "standard_no": "DZ/T 0321-2018",
+      "title": "合成规范甲",
+      "standard_no": "SYN/T 9001-2099",
       "document_type": "industry_standard",
       "status": "current",
       "source_type": "official_visual",
       "text_access": "ocr_text",
       "validation_status": "parsed",
       "can_answer": true,
-      "publish_date": "2018-07-05",
-      "implementation_date": "2018-11-01",
+      "publish_date": "2099-01-01",
+      "implementation_date": "2099-02-01",
       "ingestion_time": "2026-07-08T00:00:00+08:00"
     }
   ],

@@ -53,11 +53,15 @@ The generated key is not stored in plaintext. `API_KEYS` and the older JSON regi
 
 ## Ask
 
+Every `SYN/T` identifier and its accompanying document, clause and question
+below is a synthetic public-contract placeholder. It neither asserts corpus
+coverage nor reproduces a private acceptance case.
+
 ```bash
 curl -sS -X POST http://127.0.0.1:18080/api/ask \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: kb_live_xxx' \
-  -d '{"question":"哪个标准规定了金矿基本工程间距？"}'
+  -d '{"question":"请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。"}'
 ```
 
 Important response fields:
@@ -129,7 +133,7 @@ curl -sS -X POST http://127.0.0.1:18080/api/evidence \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: kb_live_xxx' \
   -H 'Idempotency-Key: evidence-client-20260807-0001' \
-  -d '{"question":"哪个标准规定了金矿基本工程间距？"}'
+  -d '{"question":"请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。"}'
 ```
 
 The response uses Evidence schema `1.1` and has no `answer` field. It includes:
@@ -179,17 +183,17 @@ curl -sS -X POST http://127.0.0.1:18080/api/evidence \
   -H 'X-API-Key: kb_live_xxx' \
   -H 'Idempotency-Key: exact-clause-20260807-0001' \
   -d '{
-    "question":"请核验 DZ/T 0340-2020 第6.5.3条的原文要求",
+    "question":"请核验 SYN/T 9001-2099 第1.2.3条的合成要求",
     "filters":{
-      "standard_numbers":["DZ/T 0340-2020"],
+      "standard_numbers":["SYN/T 9001-2099"],
       "authority_refs":[
-        {"standard_no":"DZ/T 0340-2020","clause_no":"6.5.3"}
+        {"standard_no":"SYN/T 9001-2099","clause_no":"1.2.3"}
       ]
     }
   }'
 ```
 
-The service never separates or recombines these pairs. It does not let clause `6.5` satisfy `6.5.3`; an absent exact leaf returns `snapshot_clause_absent`. `filters.standard_numbers` accepts at most eight documents, `authority_refs` at most 50 pairs, and `clause_ranges` at most eight same-parent ascending ranges. Range expansion is capped at 50 effective pairs. Inspect `applied_filters.authority_refs` and `exact_authority_scope` in the response before relying on the constraint.
+The service never separates or recombines these pairs. It does not let clause `1.2` satisfy `1.2.3`; an absent exact leaf returns `snapshot_clause_absent`. `filters.standard_numbers` accepts at most eight documents, `authority_refs` at most 50 pairs, and `clause_ranges` at most eight same-parent ascending ranges. Range expansion is capped at 50 effective pairs. Inspect `applied_filters.authority_refs` and `exact_authority_scope` in the response before relying on the constraint.
 
 If a public filter contradicts an explicit standard or clause in the question, the API returns HTTP 409 with `AUTHORITY_SCOPE_CONFLICT`; it never silently chooses one. Unknown top-level or nested fields return HTTP 422. Older speculative fields such as `requirements`, `evidence_slots`, or a loose `filters.clause_no` are rejected.
 
@@ -199,7 +203,7 @@ For a complete, governed document outline, name one standard and one appendix or
 curl -sS -X POST http://127.0.0.1:18080/api/evidence \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: kb_live_xxx' \
-  -d '{"question":"请依据 DZ/T 0033-2020 附录C，完整列出勘探报告C.1—C.15的章节编号和名称"}'
+  -d '{"question":"请依据 SYN/T 9002-2099 附录X，完整列出X.1—X.3的合成章节编号和名称"}'
 ```
 
 Read `document_structure.items` in its returned `order`. Treat the outline as complete only when `document_structure.complete=true`, `anomalies` is empty, and the normal automatic-use gate also passes. A missing, duplicate, out-of-order, unmapped, mismatched-scope, or governance-blocked node returns a non-answerable result; do not fill a missing row from model memory. This protected route is single-document and manifest-bounded, and does not provide bulk corpus export.
@@ -224,7 +228,7 @@ curl -sS -X POST http://127.0.0.1:18080/api/research/tasks \
   -H 'X-API-Key: kb_live_xxx' \
   -H 'Idempotency-Key: research-client-20260807-0001' \
   -d '{
-    "question":"不同矿种规范对矿体无限外推所依据的间距有哪些代表性差异？"
+    "question":"请比较SYN/T 9001-2099与SYN/T 9002-2099对合成审查步骤的示例差异。"
   }'
 ```
 
@@ -249,7 +253,7 @@ To upgrade the same basic answer, pass its `request_id` as `source_request_id` t
 ## Standards Catalog
 
 ```bash
-curl -sS 'http://127.0.0.1:18080/api/standards?standard_no=DZ/T%200205-2020&page_size=5' \
+curl -sS 'http://127.0.0.1:18080/api/standards?standard_no=SYN/T%209001-2099&page_size=5' \
   -H 'X-API-Key: kb_live_xxx'
 ```
 
@@ -267,9 +271,9 @@ curl -sS -X POST http://127.0.0.1:18080/api/feedback \
     "session_id":"session-id-from-ask",
     "request_id":"request-id-from-ask",
     "rating":"unsatisfied",
-    "question":"哪个标准规定了金矿基本工程间距？",
+    "question":"请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。",
     "reason":"wrong_clause",
-    "comment":"引用条款需要复核"
+    "comment":"合成示例的引用条款需要复核"
   }'
 ```
 

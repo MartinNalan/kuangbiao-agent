@@ -12,7 +12,11 @@
 
 T096的不可变本地验收身份以Git忽略的`data/knowledge_base_v4/runtime_private/hybrid_fixed20_t096_v1/runtime_manifest.json`及`data/knowledge_base_v4/reports/t096_retest_remediation_acceptance.md`为准，当前Manifest SHA-256为`60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`。它绑定63个Python导入闭包文件、语料`d9ea12d5...a3b0`和私有注册表`f00f17ee...9c301`；连续两次重放保持字节一致。进入导入闭包的任一Python文件变化都会使本验收身份失效并要求重新构建和回归。
 
-T096已经在当前源码和最终Manifest下重新通过420/420扩展测试、400/400生产基线核心测试及四个核心受理审查问题各10次的量化回归：40/40合同通过，70/70必需证据目标覆盖，6.5.3精确定位10/10，C.1—C.15完整、唯一、有序各10/10，错误标准替代0%，配额40/40；本地禁联网回归的P95墙钟为191.073 ms、`knowledge_ms`为162.366 ms。这些数字不代表云端状态或包含真实模型、查询Embedding调用的线上时延。T096公开Git边界已经选择性整理，`preflight t096`通过；私有`.env`、云端和GitHub仍选择T094，发布、推送和部署仍须分别获得授权。
+本轮发布门禁加固开始前，任务书绑定的`8ef6afab389c7b4c70943532bfc5fed2cb71e4e1`基线曾记录420/420扩展测试、401/401生产基线核心测试及四个私有受理审查用例各10次的量化回归：40/40合同通过，70/70必需证据目标覆盖，受控精确条款定位10/10，受控单文档结构完整、唯一、有序各10/10，错误标准替代0%，配额40/40；本地禁联网回归的P95墙钟为175.349 ms、`knowledge_ms`为155.858 ms。这些是发布加固前的候选基线，不是当前未提交工作树或下一发布提交的最终回归结论；必须在形成新的本地发布提交后，重跑T096正式集合、`origin/main`基线集合、发布门禁专项和40次量化回归，再刷新最终数字。真实问题、标准映射和期望证据只保存在Git之外的私有验收套件中，公开仓库仅记录套件摘要和聚合指标。上述数字也不代表云端状态或包含真实模型、查询Embedding调用的线上时延。私有`.env`、云端和GitHub仍选择T094，发布、推送和部署仍须分别获得授权。
+
+T096上线门禁使用外部审批Schema v2：审批必须同时绑定完整Git commit、Git跟踪生产范围的规范化`path + git_mode + byte SHA-256` bundle、Runtime Manifest、63文件import closure、corpus、既有云端虚拟环境的只读依赖指纹和私有线上验收套件摘要，且明确授权部署、激活和服务重启。切换期不联网安装依赖；远端根权限互斥锁和一次性审批标记阻止并发或重复切换。切换前必须在服务仍运行时证明线上旧Runtime身份并生成经tar、逐文件哈希和SQLite完整性验证的自包含`BACKUP_ID`，其中包括旧Runtime全部资产和虚拟环境；停服后到公网API启动前，应用库与候选库的逐表逻辑身份必须保持完全一致。任一项失败均不允许继续。部署脚本完成健康与Evidence 1.1 OpenAPI检查后只报告`cutover_complete_pending_online_acceptance`，真实问题、配额及request/trace线上验收仍需使用Git之外的受控fixture另行执行。详细操作见`deploy/README.md`。
+
+发布后验收固定为六阶段：“无网络预检 → 生产审计窗口`begin` → 唯一一次线上执行 → 生产审计`finish` → 离线finalize → 离线promote”。Trace Audit v2同时绑定部署记录、生产bundle、实际导出器、窗口、三份导出和全部Manifest正式资产聚合身份；缺少任一权威只读导出时必须停止，不能从客户端回答反推审计值。
 
 `POST /api/ask` 与 `POST /api/evidence` 共用同一套问题理解、混合召回、证据重排、权威锚点和充分性判断。前者继续生成面向用户的答案；后者在答案合成前停止，只向经认证和配额控制的下游 Agent 返回限长、可追溯的结构化证据，不开放私有 `/knowledge/*` 或全量正文。
 
@@ -171,10 +175,10 @@ PYTHONPATH=src .venv/bin/python scripts/manage_accounts.py add-quota --account u
 curl http://127.0.0.1:8000/health
 ```
 
-命令行提问：
+命令行提问。以下`SYN/T`编号、文件和问题均为公开接口的合成占位示例，不代表知识库实际收录，也不是私有验收用例：
 
 ```bash
-PYTHONPATH=src python -m mining_qa "哪个标准规定了金矿基本工程间距？"
+PYTHONPATH=src python -m mining_qa "请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。"
 ```
 
 API 调用示例：
@@ -183,7 +187,7 @@ API 调用示例：
 curl -X POST http://127.0.0.1:8000/api/ask \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: kb_live_xxx' \
-  -d '{"question":"哪个规范规定了铁矿的推荐工程间距？"}'
+  -d '{"question":"请依据SYN/T 9001-2099第1.2.3条核验合成审查要求。"}'
 ```
 
 兼容 API：显式创建综合研究任务：
@@ -192,7 +196,7 @@ curl -X POST http://127.0.0.1:8000/api/ask \
 curl -X POST http://127.0.0.1:8000/api/research/tasks \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: kb_live_xxx' \
-  -d '{"question":"不同矿种规范对矿体无限外推所依据的间距有哪些代表性差异？"}'
+  -d '{"question":"请比较SYN/T 9001-2099与SYN/T 9002-2099对合成审查步骤的示例差异。"}'
 ```
 
 使用返回的 `task_id` 查询 `/api/research/tasks/{task_id}`；任务完成后读取 `/api/research/tasks/{task_id}/result`。

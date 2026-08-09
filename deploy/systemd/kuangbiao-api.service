@@ -10,6 +10,14 @@ Group=kuangbiao
 WorkingDirectory=/opt/geowiki
 EnvironmentFile=/opt/geowiki/.env
 Environment=PYTHONPATH=/opt/geowiki/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+# These state paths are part of the T096 production-audit boundary.  Keep them
+# later than EnvironmentFile so a stale or operator-edited .env cannot make the
+# service write one file while the read-only acceptance exporter audits another.
+Environment=APP_DB_PATH=/opt/geowiki/data/app/application.sqlite
+Environment=USAGE_LOG_PATH=/opt/geowiki/data/api_calls.jsonl
+Environment=RETRIEVAL_TRACE_PATH=/opt/geowiki/data/app/retrieval_traces.jsonl
+Environment=KNOWLEDGE_GAP_TASKS_PATH=/opt/geowiki/data/knowledge_gap_tasks.jsonl
 ExecStart=/opt/geowiki/.venv/bin/uvicorn mining_qa.api:app --host 127.0.0.1 --port 18080
 Restart=on-failure
 RestartSec=3
@@ -17,9 +25,10 @@ TimeoutStopSec=30
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/geowiki/data
+ReadOnlyPaths=/opt/geowiki/data/knowledge_base_v4
 
 [Install]
 WantedBy=multi-user.target

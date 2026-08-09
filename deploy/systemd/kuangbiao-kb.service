@@ -10,6 +10,10 @@ Group=kuangbiao
 WorkingDirectory=/opt/geowiki
 EnvironmentFile=/opt/geowiki/.env
 Environment=PYTHONPATH=/opt/geowiki/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+# The candidate store is the only mutable KB-side state inspected by the T096
+# acceptance exporter.  Pin it independently of private .env overrides.
+Environment=V4_CANDIDATE_DB_PATH=/opt/geowiki/data/knowledge_base_v4/runtime_private/candidates.sqlite
 ExecStart=/opt/geowiki/.venv/bin/uvicorn mining_qa.knowledge_service:app --host 127.0.0.1 --port 18081
 Restart=on-failure
 RestartSec=3
@@ -17,9 +21,11 @@ TimeoutStopSec=20
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/geowiki/data
+ReadOnlyPaths=/opt/geowiki/data/knowledge_base_v4
+ReadWritePaths=/opt/geowiki/data/knowledge_base_v4/runtime_private/candidates.sqlite
 
 [Install]
 WantedBy=multi-user.target
