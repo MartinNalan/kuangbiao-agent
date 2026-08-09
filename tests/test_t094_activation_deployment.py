@@ -667,12 +667,47 @@ class VersionedV4ActivationDeploymentTests(unittest.TestCase):
         inspection = self.script.index('if [[ "${MODE}" == "inspect-dependencies" ]]')
         inspection_end = self.script.index("revalidate_deployment_approval()", inspection)
         block = self.script[inspection:inspection_end]
-        preseal = block.index("python3 - preseal")
+        preseal = block.index("python3 -B - preseal")
         digest = block.index("verify_runtime_dependencies.py")
         self.assertLess(preseal, digest)
         self.assertIn('"${LOCAL_PRODUCTION_BUNDLE_SHA256}"', block)
         self.assertIn('"${LOCAL_PRODUCTION_BUNDLE_B64}"', block)
         self.assertNotIn("python3 - seal", block)
+
+    def test_t096_dependency_inspection_isolated_from_deploy_and_bytecode(self) -> None:
+        inspection = self.script.index(
+            'if [[ "${MODE}" == "inspect-dependencies" ]]'
+        )
+        deploy_functions = self.script.index(
+            "revalidate_deployment_approval()", inspection
+        )
+        block = self.script[inspection:deploy_functions]
+
+        # A successful inspection terminates before any approval revalidation,
+        # backup, lock, service stop, or deployment branch can be reached.
+        self.assertRegex(block, r"exit 0\nfi\n\n\Z")
+        for forbidden in (
+            "DEPLOY_APPROVAL_FILE",
+            "validate_t096_deployment_approval",
+            "revalidate_deployment_approval",
+            "run_remote_lock_helper",
+            "v4_cutover_backup.py",
+            "systemctl ",
+            "rsync ",
+        ):
+            self.assertNotIn(forbidden, block)
+
+        # All three Python interpreters executed remotely by this branch must
+        # suppress __pycache__ writes: the host interpreter used for the path
+        # check, the streamed preseal verifier, and the virtualenv verifier.
+        for command in (
+            'python3 -B - "${app}" "${expected_requirements_sha256}"',
+            '"${SSH[@]}" "${REMOTE}" python3 -B - preseal',
+            '"${SSH[@]}" "${REMOTE}" "${CLOUD_APP_DIR}/.venv/bin/python" -I -S -B -',
+        ):
+            self.assertIn(command, block)
+        self.assertNotRegex(block, r"python3\s+-(?:\s|$)")
+        self.assertNotRegex(block, r'bin/python"\s+-I\s+-S\s+-(?:\s|$)')
 
     def test_database_logic_guard_runs_while_public_api_is_stopped(self) -> None:
         stop = self.script.index(

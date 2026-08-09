@@ -1845,7 +1845,7 @@ fi
 DEPLOY_APPROVAL_SHA256=""
 ONLINE_ACCEPTANCE_SUITE_SHA256=""
 RUNTIME_DEPENDENCY_SHA256=""
-if [[ "${RUNTIME_PROFILE}" == "t096" ]]; then
+if [[ "${MODE}" == "deploy" && "${RUNTIME_PROFILE}" == "t096" ]]; then
   DEPLOY_APPROVAL_SHA256="${VALIDATED_DEPLOY_APPROVAL_SHA256}"
   ONLINE_ACCEPTANCE_SUITE_SHA256="${VALIDATED_ONLINE_ACCEPTANCE_SUITE_SHA256}"
   RUNTIME_DEPENDENCY_SHA256="${VALIDATED_RUNTIME_DEPENDENCY_SHA256}"
@@ -1939,7 +1939,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
   echo "Dependency inspection requires direct remote root." >&2
   exit 1
 fi
-python3 - "${app}" "${expected_requirements_sha256}" <<'PY'
+python3 -B - "${app}" "${expected_requirements_sha256}" <<'PY'
 import hashlib
 import os
 import stat
@@ -1972,13 +1972,13 @@ REMOTE
   emit_approved_operational_file \
     "${PROJECT_ROOT}/scripts/verify_production_bundle.py" \
     "${LOCAL_BUNDLE_VERIFIER_SHA256}" \
-    | "${SSH[@]}" "${REMOTE}" python3 - preseal \
+    | "${SSH[@]}" "${REMOTE}" python3 -B - preseal \
       "${CLOUD_APP_DIR}" "${LOCAL_PRODUCTION_BUNDLE_SHA256}" \
       "${LOCAL_PRODUCTION_BUNDLE_B64}"
   DEPENDENCY_INSPECTION_OUTPUT="$(emit_approved_operational_file \
     "${PROJECT_ROOT}/scripts/verify_runtime_dependencies.py" \
     "${LOCAL_DEPENDENCY_HELPER_SHA256}" \
-    | "${SSH[@]}" "${REMOTE}" "${CLOUD_APP_DIR}/.venv/bin/python" -I -S - \
+    | "${SSH[@]}" "${REMOTE}" "${CLOUD_APP_DIR}/.venv/bin/python" -I -S -B - \
       generate --python "${CLOUD_APP_DIR}/.venv/bin/python" \
       --project-root "${CLOUD_APP_DIR}" --venv-root "${CLOUD_APP_DIR}/.venv" \
       --requirements "${CLOUD_APP_DIR}/requirements.txt" --digest-only)"
