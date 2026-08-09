@@ -4,13 +4,31 @@
 
 ## 当前阶段
 
-当前应用版本为 **v3.2.0**，生产知识与检索运行时为 **`v4-hybrid-fixed20-p1fix-t094-v1`**。系统已具备私有知识库问答、受控 Agentic RAG、统一问答入口、自动检索深度选择、面向下游 Agent 的结构化证据接口、持久化跨文档研究任务、统一问题分类与多级业务确认、大模型第一语义阶段、按证据目标拆解的复合关系检索、矿业权办事流程关系检索、邀请码与邮箱验证注册、登录会话、用户 API Key、每日次数配额、会话历史、标准目录、开发者控制台，以及由管理员审核发布的领域词典治理入口。
+当前应用版本为 **v3.2.0**。已部署的私有/云端生产知识与检索运行时仍为 **`v4-hybrid-fixed20-p1fix-t094-v1`**。本地复测修复候选 **`v4-hybrid-fixed20-structure-t096-v1`** 已通过独立本地验收，最终Manifest SHA-256为 **`60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`**；这不表示已部署、已重启线上服务或已替换T094。当前T096工作树已经修改T094固定导入闭包内的源码，因此不能从本工作树直接重部署T094；回滚必须使用T096部署前创建的完整`BACKUP_ID`，或独立冻结并通过哈希验证的T094发布包。系统已具备私有知识库问答、受控 Agentic RAG、统一问答入口、自动检索深度选择、面向下游 Agent 的结构化证据接口、持久化跨文档研究任务、统一问题分类与多级业务确认、大模型第一语义阶段、按证据目标拆解的复合关系检索、矿业权办事流程关系检索、邀请码与邮箱验证注册、登录会话、用户 API Key、每日次数配额、会话历史、标准目录、开发者控制台，以及由管理员审核发布的领域词典治理入口。
 
 网页只提供一个问答入口。后端根据问题的明确程度、证据槽位和任务复杂度自动选择直接查证或异步综合研究。直接查证链路为：认证/限流 -> 低成本领域门控 -> 当前问题与最近用户问题 -> DeepSeek 错别字校准、意图理解、歧义判断与受保护规划 -> 业务 Schema 校验 -> FTS5 关键词与 Qwen 向量并行召回 -> RRF、头部保护与结构保留 -> 条款级证据审查 -> 最多一次补充检索 -> 受证据约束的回答。T094 将 fixed-20 生产实现抽取到不依赖历史 A/B 或 Gold 文件的包内模块，并继续让 Final 证据保留、证据充分性判断和答案生成共享 T092 的哈希绑定 `TechnicalSufficiencyDecision`；缺失、篡改或版本不一致时会安全拒绝。综合研究复用同一问题分类，再进入候选目录枚举、逐文件限定检索、AND 证据组校验、结构化事实抽取、对比矩阵和覆盖说明。
 
-当前 v4 私有语料包含 156 份文档、20,670 个内容单元和 23,250 个检索叶节点。运行时使用独立 FTS5、23,250 个持久化 `qwen3.7-text-embedding` 1024 维文档向量和精确余弦扫描；不使用 ANN 或知识图谱。私有 `/knowledge/*` 仅供后端调用，公网不得访问。
+已部署的T094私有语料包含156份文档、20,670个内容单元和23,250个检索叶节点。本地T096候选复用T095已经验收的结构知识资产，包含156份文档、3,645页、20,676个内容单元、24,174个检索行，其中23,256个可检索并具有持久化的`qwen3.7-text-embedding` 1024维向量；本轮改变的是Evidence边界和完整Python导入闭包，不重建这些知识资产。两套运行时都使用独立FTS5和精确余弦扫描，不使用ANN或知识图谱。私有`/knowledge/*`仅供后端调用，公网不得访问。
+
+T096的不可变本地验收身份以Git忽略的`data/knowledge_base_v4/runtime_private/hybrid_fixed20_t096_v1/runtime_manifest.json`及`data/knowledge_base_v4/reports/t096_retest_remediation_acceptance.md`为准，当前Manifest SHA-256为`60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`。它绑定63个Python导入闭包文件、语料`d9ea12d5...a3b0`和私有注册表`f00f17ee...9c301`；连续两次重放保持字节一致。进入导入闭包的任一Python文件变化都会使本验收身份失效并要求重新构建和回归。
+
+T096已经在当前源码和最终Manifest下重新通过420/420扩展测试、400/400生产基线核心测试及四个核心受理审查问题各10次的量化回归：40/40合同通过，70/70必需证据目标覆盖，6.5.3精确定位10/10，C.1—C.15完整、唯一、有序各10/10，错误标准替代0%，配额40/40；本地禁联网回归的P95墙钟为191.073 ms、`knowledge_ms`为162.366 ms。这些数字不代表云端状态或包含真实模型、查询Embedding调用的线上时延。T096公开Git边界已经选择性整理，`preflight t096`通过；私有`.env`、云端和GitHub仍选择T094，发布、推送和部署仍须分别获得授权。
 
 `POST /api/ask` 与 `POST /api/evidence` 共用同一套问题理解、混合召回、证据重排、权威锚点和充分性判断。前者继续生成面向用户的答案；后者在答案合成前停止，只向经认证和配额控制的下游 Agent 返回限长、可追溯的结构化证据，不开放私有 `/knowledge/*` 或全量正文。
+
+当前结构化证据合同为 **Evidence Schema 1.1**。下游自动组织结论至少要求`status=ready && answerable=true && manual_review_required=false`，并只能使用返回的`sources`；`has_clause_level_evidence=true`只说明至少存在一条可审计的条款级直接证据，不代表全部必需目标均已覆盖。`ready`响应中的每个`Source`都必须满足直接证据审计不变量，未治理的背景候选只能留在内部诊断中，不得混入公开`sources`。响应通过`target_coverage`、`evidence_relations`、`reason_codes`、扩展`knowledge_snapshot`、`applied_filters`、`recommended_action`、`request_id/trace_id`和规范比较人工复核信号提供机器可读审计信息。`unit_id`保留旧版检索叶语义，新接入应同时保存`retrieval_unit_id`和`content_unit_ids`，不能假定二者相同。
+
+`conflicts`关系不能由原始`governed=true`、关键词接近或模型推断产生。它必须来自绑定当前快照的完整审批证明，每侧引用都经规范位置＋不可变资产双定位及引文哈希校验；一旦返回已证明冲突或无法证明等价，下游必须转人工复核。
+
+Evidence引用不假定所有官方材料都有标准号。有编号的标准或文件使用`standard_no + clause_no/section_path`定位；没有编号的官方办事指南等材料允许`standard_no=null`，但必须使用稳定`document_id + clause_no/section_path`定位。两类来源都必须同时满足文档定位和文档内部位置定位，不能仅凭标题或引文成为可自动采用的直接证据。
+
+无编号材料的真实文档定位不写入公开代码，而由Git忽略的私有reference registry把语义别名映射到当前快照内的稳定定位。T096候选继续治理2个别名、4个引用，并将当前私有注册表、Manifest、corpus和retrieval快照共同绑定；文件缺失、哈希漂移、快照不匹配或别名数量异常时，系统在检索前失败关闭。
+
+同一Evidence端点还支持受治理的单文档结构枚举：明确给出标准号和附录/章节后，系统按Manifest声明的父子范围返回`document_structure`，不经过普通Top-K截断；只有`complete=true`、结构异常为空且全部Evidence门槛通过时，调用方才能把目录视为完整。
+
+`/api/evidence`公开支持`question`、关联用`session_id`，以及`filters.domain`、`document_types`、`standard_numbers`、成对`authority_refs`和同一直接父节点内的`clause_ranges`。未知字段返回HTTP 422；公开过滤与问题中明确写出的标准/条款冲突时返回HTTP 409，不能静默覆盖。`applied_filters`回显规范化后的实际范围。该接口的`session_id`不读取历史；`ready`及域内证据不足各消费1个配额单位，澄清和领域外消费0。
+
+`POST /api/evidence`和`POST /api/research/tasks`支持可选`Idempotency-Key`。同一认证身份、同端点和同请求体在24小时内重试时重放原HTTP状态与原JSON，不重复调用模型、扣减/预留配额、创建或调度任务；不同请求体复用同一键或首请求仍在执行时返回HTTP 409。完整字段、上限、重放Header和兼容说明见`docs/API_SPEC.md`及`docs/OPENAPI_QUICKSTART.md`。
 
 ## 文档
 
@@ -94,7 +112,7 @@ AGENTMAIL_BASE_URL=https://api.agentmail.to/v0
 
 v4 语料、检索叶、FTS 和向量矩阵均属于私有运行资产，不提交 Git。其本地启动和哈希校验方法见 `docs/KNOWLEDGE_BASE_MVP_RUNBOOK.md`。
 
-本地知识库证据不足时，默认快速返回证据不足，并记录知识库缺口任务；后台后续再进行官方来源补充、OCR 和候选入库审核。若设置 `ENABLE_SYNC_WEB_SUPPLEMENT=true`，同步请求会尝试查询国家标准公开系统和自然资源标准化信息服务平台，但仍不会在缺少正文证据时生成条款级结论。
+本地知识库证据不足时，公共`/api/ask`与`/api/evidence`只返回事实化`reason_codes`和确定性的`recommended_action`，不隐式联网、不写候选区，也不创建持久化知识缺口任务；重复请求因此不会产生重复治理记录。即使历史配置保留`ENABLE_SYNC_WEB_SUPPLEMENT=true`，Evidence 1.1公共读主链也不会据此执行同步补库。官方来源补充、OCR和候选入库必须由独立、显式授权的知识治理流程完成。
 
 联网或 OCR 新获得的数据应先进入候选暂存区，管理员确认后才进入正式知识库和索引。
 

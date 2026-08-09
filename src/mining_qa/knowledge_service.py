@@ -13,10 +13,21 @@ from . import __version__
 from .knowledge_store import DEFAULT_DB_PATH, KnowledgeStore
 from .v4_candidate_store import V4CandidateStore
 from .v4_retrieval_store_t094 import (
-    DEFAULT_RUNTIME_MANIFEST,
     RUNTIME_ID as T094_RUNTIME_ID,
     T094V4KnowledgeStore,
 )
+from .v4_retrieval_store_t095 import (
+    RUNTIME_ID as T095_RUNTIME_ID,
+    T095V4KnowledgeStore,
+)
+from .v4_retrieval_store_t096 import (
+    DEFAULT_RUNTIME_MANIFEST as T096_DEFAULT_RUNTIME_MANIFEST,
+    RUNTIME_ID as T096_RUNTIME_ID,
+    T096V4KnowledgeStore,
+)
+
+
+DEFAULT_RUNTIME_MANIFEST = T096_DEFAULT_RUNTIME_MANIFEST
 
 
 def db_path_from_env() -> Path:
@@ -24,14 +35,14 @@ def db_path_from_env() -> Path:
 
 
 def runtime_version_from_env() -> str:
-    return os.getenv("KNOWLEDGE_RUNTIME_VERSION", "v3").strip().lower() or "v3"
+    return os.getenv("KNOWLEDGE_RUNTIME_VERSION", "v4").strip().lower() or "v4"
 
 
 def build_store(
     runtime_version: str | None = None,
     *,
     query_embedder: Any | None = None,
-) -> KnowledgeStore | T094V4KnowledgeStore:
+) -> KnowledgeStore | T094V4KnowledgeStore | T095V4KnowledgeStore | T096V4KnowledgeStore:
     version = (runtime_version or runtime_version_from_env()).strip().lower()
     if version == "v3":
         return KnowledgeStore(db_path_from_env())
@@ -55,9 +66,14 @@ def build_store(
     )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     runtime_id = str(manifest.get("runtime_id") or "")
-    if runtime_id != T094_RUNTIME_ID:
+    store_type = {
+        T094_RUNTIME_ID: T094V4KnowledgeStore,
+        T095_RUNTIME_ID: T095V4KnowledgeStore,
+        T096_RUNTIME_ID: T096V4KnowledgeStore,
+    }.get(runtime_id)
+    if store_type is None:
         raise RuntimeError(f"unsupported v4 runtime manifest: {runtime_id}")
-    return T094V4KnowledgeStore(
+    return store_type(
         manifest_path,
         query_embedder=query_embedder,
         legacy_admin_store=candidate_store,

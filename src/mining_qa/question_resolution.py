@@ -276,12 +276,16 @@ class QuestionResolver:
                     "intent 优先使用 authority_responsibility、service_materials、service_procedure_basis、"
                     "service_time_limit、standard_selection、definition_explanation、engineering_distance_lookup、"
                     "projection_numeric_rule、projection_comparison、legal_responsibility、"
-                    "reserve_estimation_basis、general 之一。"
+                    "reserve_estimation_basis、document_structure_lookup、general 之一。"
                     "同时按统一分类给出 primary_intent：standard_catalog_lookup、status_verification、"
                     "clause_lookup、definition_lookup、numeric_table_lookup、service_materials、service_workflow、"
                     "authority_jurisdiction、eligibility_condition、cross_document_comparison、document_inventory、"
-                    "reserve_estimation_basis、technical_method 或 out_of_scope。采矿权材料问题必须抽取 application_type；"
-                    "application_type=change 时还必须抽取 change_subtype。用户已明确‘扩大范围’等子事项时"
+                    "document_structure_lookup、reserve_estimation_basis、technical_method 或 out_of_scope。"
+                    "document_structure_lookup 用于用户明确指定 DZ/DZ/T 自然资源行业标准并询问附录、章节、"
+                    "编写提纲、附图、附表、附件、层级或缺章等单文件结构的问题；不得把它改成跨文件"
+                    "document_inventory，也不得仅因模型判断为领域外而覆盖用户原样给出的标准范围和结构目标。"
+                    "采矿权材料问题必须抽取 application_type；application_type=change 时还必须抽取 change_subtype。"
+                    "用户已明确‘扩大范围’等子事项时"
                     "不得再次要求确认。领域词典不负责决定 primary_intent。"
                     "候选解释必须完整、互斥、仍属于地质矿产领域，并可直接作为后续知识库检索问题。"
                     "最多给出4个候选，不得在候选中预设答案。转采、权限、材料等已确认业务规则不能被改写。"
@@ -725,6 +729,9 @@ class QuestionResolver:
         model_primary = payload.primary_intent.strip()
         if model_primary not in PRIMARY_INTENTS:
             model_primary = legacy_primary_intent(payload.intent)
+        proposed_model_primary = model_primary
+        model_override_blocked = False
+        model_guard_reason = "none"
         if (
             fallback.primary_intent == "service_workflow"
             and model_primary == "service_materials"
@@ -733,13 +740,32 @@ class QuestionResolver:
         ):
             model_primary = "service_workflow"
         if (
+            model_primary == "document_structure_lookup"
+            and fallback.primary_intent != "document_structure_lookup"
+        ):
+            # The model cannot manufacture the joint admission conditions. The
+            # explicit user DZ/DZ/T scope, static gate and structure signals
+            # must already have produced the deterministic fallback intent.
+            model_primary = fallback.primary_intent
+            model_override_blocked = proposed_model_primary != model_primary
+            model_guard_reason = "document_structure_joint_guard"
+        elif (
             payload.confidence < self.settings.question_resolution_min_confidence
             or (
                 plan.intent in PROTECTED_QUERY_INTENTS
                 and model_primary not in {fallback.primary_intent, *fallback.secondary_intents}
             )
         ):
+            below_confidence_floor = (
+                payload.confidence < self.settings.question_resolution_min_confidence
+            )
             model_primary = fallback.primary_intent
+            model_override_blocked = proposed_model_primary != model_primary
+            model_guard_reason = (
+                "confidence_floor"
+                if below_confidence_floor
+                else "protected_query_intent"
+            )
 
         model_payload = payload.model_dump(mode="json")
         model_payload["primary_intent"] = model_primary
@@ -774,6 +800,23 @@ class QuestionResolver:
                 ambiguities=fallback.ambiguities,
                 missing_slots=fallback.missing_slots,
             )
+        if plan.intent == "document_structure_lookup":
+            # The user-scoped DZ/DZ/T standard and single-document structure
+            # target are deterministic routing constraints.  A model may
+            # improve wording, but cannot turn this route into out_of_scope or
+            # into the cross-document inventory strategy.
+            classification = replace(
+                classification,
+                primary_intent=fallback.primary_intent,
+                secondary_intents=fallback.secondary_intents,
+                target_entity=fallback.target_entity,
+                business_action=fallback.business_action,
+                document_types=fallback.document_types,
+                evidence_slots=fallback.evidence_slots,
+                output_shape=fallback.output_shape,
+                ambiguities=fallback.ambiguities,
+                missing_slots=fallback.missing_slots,
+            )
         classification = replace(
             classification,
             application_type=(
@@ -793,6 +836,21 @@ class QuestionResolver:
             ),
         )
         classification = merge_slot_updates(classification, fallback.resolved_slots)
+        domain_decision = self.domain_gate.check(plan.original_query)
+        classification = replace(
+            classification,
+            diagnostics={
+                **fallback.diagnostics,
+                "domain_gate_in_scope": domain_decision.in_scope,
+                "domain_gate_reason": domain_decision.reason,
+                "domain_gate_matched_terms": tuple(domain_decision.matched_terms),
+                "model_primary_intent": proposed_model_primary,
+                "model_confidence": payload.confidence,
+                "model_override_blocked": model_override_blocked,
+                "classification_guard": model_guard_reason,
+                "final_primary_intent": classification.primary_intent,
+            },
+        )
         if (
             classification.business_action
             and classification.primary_intent == "eligibility_condition"

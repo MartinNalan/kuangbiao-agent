@@ -20,6 +20,7 @@ import numpy as np
 from .config import get_settings
 from .mnr_policy_allowlist import normalize_document_number
 from .query_understanding import QueryPlan, query_plan_from_payload
+from .query_classification import controlled_document_types
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -366,6 +367,7 @@ class V4KnowledgeStore:
             "service": "mining-knowledge-base",
             "runtime_version": "v4",
             "runtime_id": self.manifest["runtime_id"],
+            "asset_snapshot_id": self.manifest.get("asset_snapshot_id"),
             "runtime_status": self.manifest["status"],
             "storage": "sqlite_fts5_plus_numpy_exact_cosine",
             "db_path": str(self.db_path),
@@ -1035,7 +1037,12 @@ class V4KnowledgeStore:
         limit = max(5, min(int(payload.get("limit") or 60), 200))
         title_terms = [str(value).strip() for value in payload.get("title_terms") or [] if str(value).strip()][:20]
         standard_numbers = [str(value).strip() for value in payload.get("standard_numbers") or [] if str(value).strip()][:20]
-        document_types = {str(value).strip() for value in payload.get("document_types") or [] if str(value).strip()}
+        document_types = set(
+            controlled_document_types(
+                payload.get("document_types"),
+                expand_standard=True,
+            )
+        )
         rows = [
             row
             for row in self.documents.values()

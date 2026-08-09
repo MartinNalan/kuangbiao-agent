@@ -11,6 +11,7 @@ validates its own immutable Manifest.
 from collections import OrderedDict
 from concurrent.futures import Future
 from copy import deepcopy
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -23,9 +24,20 @@ from typing import Any
 
 import numpy as np
 
+from . import __version__
+from .authority_anchor import (
+    AuthorityReference,
+    authority_references_from_filters,
+    canonical_authority_filters,
+    normalize_clause_ref,
+)
 from .config import Settings, get_settings
 from .mnr_policy_allowlist import normalize_document_number
-from .query_classification import controlled_document_types
+from .query_classification import (
+    controlled_document_types,
+    explicit_document_titles,
+    normalize_document_title,
+)
 from .query_understanding import QueryPlan, query_plan_from_payload
 
 
@@ -39,15 +51,40 @@ QUERY_INSTRUCT = (
     "authoritative provision or evidence passage."
 )
 FINAL_POOL_SIZE = 20
-STATUS_MARKERS = (
-    "是否现行",
-    "是否废止",
-    "还有效",
-    "是否有效",
-    "已废止",
-    "被替代",
-    "现行规定",
-)
+def _is_status_plan(plan: QueryPlan) -> bool:
+    return bool(
+        plan.intent == "standard_selection"
+        and plan.classification is not None
+        and plan.classification.primary_intent == "status_verification"
+    )
+
+
+def _status_metadata_row_is_governed(item: dict[str, Any]) -> bool:
+    checked_at = str(item.get("status_checked_at") or "").strip()
+    try:
+        datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return bool(
+        item.get("source_type") == "official_metadata"
+        and item.get("text_access") == "metadata_only"
+        and str(item.get("status_evidence") or "").strip()
+        and str(item.get("status_source") or "").strip()
+        and str(item.get("validation_status") or "").strip().lower()
+        in {"approved", "approved_for_service", "pass", "validated"}
+        and str(item.get("effective_status") or "").strip().lower()
+        in {
+            "current",
+            "effective",
+            "现行",
+            "有效",
+            "repealed",
+            "expired",
+            "superseded",
+            "废止",
+            "失效",
+        }
+    )
 
 
 def sha256_file(path: Path) -> str:
@@ -261,6 +298,57 @@ class CleanV4KnowledgeStore:
         if callable(close):
             close()
 
+    def _knowledge_snapshot(self) -> dict[str, Any]:
+        manifest = getattr(self, "manifest", {}) or {}
+        artifacts = manifest.get("artifacts") or {}
+        corpus = artifacts.get("corpus") or {}
+        retrieval_units = artifacts.get("retrieval_units") or {}
+        fts = artifacts.get("fts") or {}
+        vectors = artifacts.get("document_vectors") or {}
+        structure = artifacts.get("document_structure") or {}
+        private_references = artifacts.get("private_reference_registry") or {}
+        closure = (manifest.get("runtime_sources") or {}).get(
+            "python_import_closure"
+        ) or {}
+        source_hashes = closure.get("files") or {}
+
+        def content_build_id(name: str, artifact: dict[str, Any]) -> str | None:
+            digest = str(artifact.get("sha256") or "").strip()
+            return f"{name}-sha256:{digest}" if digest else None
+
+        return {
+            "evidence_runtime_id": str(manifest.get("runtime_id") or ""),
+            "corpus_snapshot_id": str(corpus.get("sha256") or ""),
+            "evidence_contract_version": "1.1",
+            "runtime_manifest_sha256": (
+                sha256_file(self.manifest_path)
+                if getattr(self, "manifest_path", None)
+                and self.manifest_path.is_file()
+                else None
+            ),
+            "application_version": __version__,
+            "asset_snapshot_id": manifest.get("asset_snapshot_id"),
+            "algorithm_snapshot_id": manifest.get("algorithm_snapshot_id"),
+            "retrieval_build_id": content_build_id(
+                "retrieval-units", retrieval_units
+            ),
+            "retrieval_units_sha256": retrieval_units.get("sha256"),
+            "fts_build_id": content_build_id("fts", fts),
+            "fts_index_sha256": fts.get("sha256"),
+            "vector_build_id": content_build_id("vectors", vectors),
+            "vector_index_sha256": vectors.get("sha256"),
+            "structure_build_id": content_build_id("structure", structure),
+            "structure_index_sha256": structure.get("sha256"),
+            "decision_version": "t092",
+            "decision_sha256": source_hashes.get(
+                "src/mining_qa/technical_sufficiency_decision_t092.py"
+            ),
+            "runtime_import_closure_sha256": closure.get("closure_sha256"),
+            "private_reference_registry_sha256": private_references.get(
+                "sha256"
+            ),
+        }
+
     def health(self) -> dict[str, Any]:
         candidate_count = 0
         if self.legacy_admin_store is not None:
@@ -321,6 +409,9 @@ class CleanV4KnowledgeStore:
     def _scope_unit_indices(
         self, plan: QueryPlan, filters: dict[str, Any]
     ) -> tuple[list[int] | None, dict[str, Any]]:
+        del plan
+        filters = canonical_authority_filters(filters)
+        authority_refs = authority_references_from_filters(filters)
         document_ids: set[str] | None = None
         explicit_document_id = str(filters.get("document_id") or "").strip()
         if explicit_document_id:
@@ -347,6 +438,18 @@ class CleanV4KnowledgeStore:
                 if document_ids is None
                 else document_ids & number_documents
             )
+        requested_title = normalize_document_title(filters.get("document_title"))
+        if requested_title:
+            title_documents = {
+                document_id
+                for document_id, document in self.documents.items()
+                if normalize_document_title(document.get("title")) == requested_title
+            }
+            document_ids = (
+                title_documents
+                if document_ids is None
+                else document_ids & title_documents
+            )
         requested_types = filters.get("document_types") or []
         if isinstance(requested_types, str):
             requested_types = [requested_types]
@@ -360,6 +463,8 @@ class CleanV4KnowledgeStore:
             document_ids = (
                 type_documents if document_ids is None else document_ids & type_documents
             )
+        if authority_refs:
+            return self._exact_authority_scope(authority_refs, document_ids)
         if document_ids is None:
             return None, {"applied": False, "document_ids": []}
         indices = [
@@ -371,6 +476,165 @@ class CleanV4KnowledgeStore:
             "applied": True,
             "document_ids": sorted(document_ids),
             "unit_count": len(indices),
+        }
+
+    def _exact_authority_scope(
+        self,
+        references: tuple[AuthorityReference, ...],
+        document_ids: set[str] | None,
+    ) -> tuple[list[int], dict[str, Any]]:
+        """Resolve exact authority pairs without invoking relevance ranking."""
+
+        raw_index, governed_index = self._build_exact_authority_indices()
+        eligible_index: dict[tuple[str, str], list[str]] = {}
+        for key, unit_ids in governed_index.items():
+            eligible_index[key] = [
+                unit_id
+                for unit_id in unit_ids
+                if document_ids is None
+                or self.units[self.unit_index[unit_id]].document_id in document_ids
+            ]
+
+        matched: list[dict[str, str]] = []
+        missing: list[dict[str, str]] = []
+        blocked: list[dict[str, str]] = []
+        filter_conflicts: list[dict[str, str]] = []
+        protected_ids: list[str] = []
+        all_ids: list[str] = []
+        for reference in references:
+            payload = reference.to_payload()
+            key = (reference.standard_no, reference.clause_no)
+            eligible_ids = list(dict.fromkeys(eligible_index.get(key, ())))
+            if eligible_ids:
+                matched.append(payload)
+                # One structural clause can span several governed retrieval
+                # leaves.  Protect every exact leaf so a later fragment
+                # containing a condition or exception cannot be clipped by a
+                # relevance score or by the ordinary fixed candidate pool.
+                protected_ids.extend(eligible_ids)
+                all_ids.extend(eligible_ids)
+            elif governed_index.get(key):
+                filter_conflicts.append(payload)
+            elif raw_index.get(key):
+                blocked.append(payload)
+            else:
+                missing.append(payload)
+
+        ordered_ids = list(dict.fromkeys((*protected_ids, *all_ids)))
+        indices = [self.unit_index[unit_id] for unit_id in ordered_ids]
+        reason_codes = []
+        if missing:
+            reason_codes.append("snapshot_clause_absent")
+        if blocked:
+            reason_codes.append("governance_blocked")
+        if filter_conflicts:
+            reason_codes.append("scope_filter_conflict")
+        matched_document_ids = sorted(
+            {self.units[index].document_id for index in indices}
+        )
+        return indices, {
+            "applied": True,
+            "exact_authority_scope": True,
+            "requested_authority_refs": [
+                reference.to_payload() for reference in references
+            ],
+            "matched_authority_refs": matched,
+            "missing_authority_refs": missing,
+            "blocked_authority_refs": blocked,
+            "filter_conflict_authority_refs": filter_conflicts,
+            "protected_ids": protected_ids,
+            "reason_codes": reason_codes,
+            "document_ids": matched_document_ids,
+            "unit_count": len(indices),
+        }
+
+    def _build_exact_authority_indices(
+        self,
+    ) -> tuple[
+        dict[tuple[str, str], list[str]],
+        dict[tuple[str, str], list[str]],
+    ]:
+        cached_raw = getattr(self, "_exact_authority_raw_index", None)
+        cached_governed = getattr(self, "_exact_authority_governed_index", None)
+        if isinstance(cached_raw, dict) and isinstance(cached_governed, dict):
+            return cached_raw, cached_governed
+
+        raw_index: dict[tuple[str, str], list[str]] = {}
+        governed_index: dict[tuple[str, str], list[str]] = {}
+        rows = getattr(self, "rows", ())
+        for row in rows:
+            document_id = str(row.get("document_id") or "")
+            document = self.documents.get(document_id) or {}
+            standard_no = normalize_document_number(
+                row.get("standard_no") or document.get("standard_no")
+            ).upper()
+            clause_no = normalize_clause_ref(row.get("clause_no"))
+            unit_id = str(row.get("retrieval_unit_id") or "")
+            if not standard_no or not clause_no or not unit_id:
+                continue
+            key = (standard_no, clause_no)
+            raw_index.setdefault(key, []).append(unit_id)
+            if (
+                bool(row.get("search_eligible"))
+                and bool(row.get("citation_eligible"))
+                and document.get("effective_status") == "current"
+                and document.get("review_status") == "approved_for_service"
+                and int(document.get("can_answer") or 0) == 1
+                and unit_id in self.unit_index
+            ):
+                governed_index.setdefault(key, []).append(unit_id)
+
+        # Older clean-store test doubles may expose only loaded Units.  They
+        # still receive exact matching, while production T094 uses the richer
+        # row-level governance checks above.
+        if not rows:
+            for unit in self.units:
+                key = (
+                    normalize_document_number(unit.standard_no).upper(),
+                    normalize_clause_ref(unit.clause_no),
+                )
+                if not all(key):
+                    continue
+                raw_index.setdefault(key, []).append(unit.unit_id)
+                governed_index.setdefault(key, []).append(unit.unit_id)
+
+        raw_index = {
+            key: list(dict.fromkeys(unit_ids)) for key, unit_ids in raw_index.items()
+        }
+        governed_index = {
+            key: list(dict.fromkeys(unit_ids))
+            for key, unit_ids in governed_index.items()
+        }
+        # Assignment happens only after both local maps are complete, so a
+        # concurrent first request can at worst build the same immutable view
+        # twice; it can never observe a partially populated index.
+        self._exact_authority_raw_index = raw_index
+        self._exact_authority_governed_index = governed_index
+        return raw_index, governed_index
+
+    def _exact_authority_frontier(
+        self, indices: list[int], scope_trace: dict[str, Any]
+    ) -> dict[str, Any]:
+        protected_ids = [
+            unit_id
+            for unit_id in scope_trace.get("protected_ids", [])
+            if unit_id in self.unit_index
+        ]
+        scoped_ids = [self.units[index].unit_id for index in indices]
+        candidate_order = list(dict.fromkeys((*protected_ids, *scoped_ids)))
+        return {
+            "candidate_ids": candidate_order,
+            "candidate_order": candidate_order,
+            "trace": {
+                "lexical_top50_ids": [],
+                "dense_top60_ids": [],
+                "candidate_union_count": len(candidate_order),
+                "route_details": {},
+                "admission_trace": {"used": False},
+                "scoped": True,
+                "exact_authority_scope": True,
+                "protected_ids": protected_ids,
+            },
         }
 
     def _lexical_frontier(self, query: str, fts: Any) -> dict[str, Any]:
@@ -492,10 +756,7 @@ class CleanV4KnowledgeStore:
             for value in plan.standard_numbers
             if normalize_document_number(value)
         }
-        title_query = query
-        for marker in STATUS_MARKERS:
-            title_query = title_query.replace(marker, "")
-        title_query = re.sub(r"[《》？?，,。\s]", "", title_query)
+        requested_titles = explicit_document_titles(plan.original_query or query)
         matched = [
             document
             for document in self.documents.values()
@@ -506,11 +767,9 @@ class CleanV4KnowledgeStore:
             )
             or (
                 not requested_numbers
-                and title_query
-                and (
-                    title_query in _compact(str(document.get("title") or ""))
-                    or _compact(str(document.get("title") or "")) in title_query
-                )
+                and len(requested_titles) == 1
+                and normalize_document_title(document.get("title"))
+                == requested_titles[0]
             )
         ]
         items = []
@@ -518,7 +777,14 @@ class CleanV4KnowledgeStore:
             effective = str(document.get("effective_status") or "unverified")
             label = {
                 "current": "现行有效",
+                "effective": "现行有效",
+                "现行": "现行有效",
+                "有效": "现行有效",
                 "repealed": "已废止或失效",
+                "expired": "已失效",
+                "superseded": "已被替代",
+                "废止": "已废止或失效",
+                "失效": "已失效",
                 "governance_conflict": "时效状态存在冲突，待人工复核",
                 "unverified": "未完成官方时效核验",
             }.get(effective, effective)
@@ -571,6 +837,16 @@ class CleanV4KnowledgeStore:
                 }
             )
         elapsed = (perf_counter() - started) * 1000.0
+        has_governed_status = any(
+            _status_metadata_row_is_governed(item) for item in items
+        )
+        reason_codes = (
+            ["snapshot_document_absent"]
+            if not matched
+            else ["governance_blocked"]
+            if not has_governed_status
+            else []
+        )
         return {
             "query": query,
             "results": items,
@@ -585,15 +861,19 @@ class CleanV4KnowledgeStore:
                 retrieval_round=1,
             ),
             "coverage": {
-                "has_clause_level_evidence": bool(items),
+                # Official catalog metadata proves document status, never a
+                # standard-body clause.
+                "has_clause_level_evidence": False,
                 "has_page_level_evidence": False,
                 "needs_web_supplement": not items,
+                "reason_codes": reason_codes,
                 "notes": []
                 if items
                 else ["知识库中没有可核验的目标文件时效元数据。"],
                 "query_plan": {
                     "normalized_query": plan.normalized_query,
                     "intent": plan.intent,
+                    "retrieval_branch": plan.retrieval_branch,
                     "status_lookup": True,
                 },
             },
@@ -666,6 +946,7 @@ class CleanV4KnowledgeStore:
                 "query_plan": {
                     "normalized_query": plan.normalized_query,
                     "intent": plan.intent,
+                    "retrieval_branch": plan.retrieval_branch,
                     "governed_intent": plan.governed_intent,
                     "retrieval_allowed": False,
                 },
@@ -678,14 +959,18 @@ class CleanV4KnowledgeStore:
         plan = query_plan_from_payload(query, payload.get("retrieval_plan"))
         if not plan.retrieval_allowed:
             return self._stopped_response(query, plan, started)
-        if any(marker in query for marker in STATUS_MARKERS):
+        if _is_status_plan(plan):
             return self._status_search(query, plan, started)
         filters = payload.get("filters") or {}
         options = payload.get("options") or {}
         top_k = max(1, min(int(options.get("top_k") or 10), 50))
         include_full_text = bool(options.get("include_full_text"))
         retrieval_round = max(1, int(options.get("retrieval_round") or 1))
-        if plan.governed_intent and plan.governed_intent != "other":
+        if plan.scope_origin == "semantic_target" and plan.retrieval_query:
+            lexical_query = plan.retrieval_query
+            semantic_query = plan.retrieval_query
+            structural_question = plan.structural_query or plan.retrieval_query
+        elif plan.governed_intent and plan.governed_intent != "other":
             lexical_query = plan.lexical_query or plan.normalized_query or query
             semantic_query = plan.semantic_query or plan.normalized_query or query
             structural_question = (
@@ -695,30 +980,89 @@ class CleanV4KnowledgeStore:
             lexical_query = query
             semantic_query = query
             structural_question = plan.structural_query or query
-        query_vector, embedding_ms, vector_error = self._embed_query(semantic_query)
-        scope_indices, scope_trace = self._scope_unit_indices(plan, filters)
-        fts = self.t068.t063.t029.FtsSearcher(self.fts_path, self.units)
         try:
-            if scope_indices is not None:
-                frontier = self._scoped_frontier(
-                    lexical_query, query_vector, scope_indices
-                )
-            elif query_vector is not None:
-                frontier = self.t068.retrieve_candidate_frontier(
-                    question=lexical_query,
-                    query_vector=query_vector,
-                    units=self.units,
-                    units_by_document=self.units_by_document,
-                    row_by_id=self.row_by_id,
-                    fts=fts,
-                    document_vectors=self.document_vectors,
-                )
-            else:
-                frontier = self._lexical_frontier(lexical_query, fts)
-        finally:
-            fts.close()
+            scope_indices, scope_trace = self._scope_unit_indices(plan, filters)
+        except (TypeError, ValueError) as exc:
+            elapsed = (perf_counter() - started) * 1000.0
+            return {
+                "query": query,
+                "results": [],
+                "retrieval": self._retrieval_stats(
+                    full_text_ids=[],
+                    dense_ids=[],
+                    candidate_count=0,
+                    embedding_ms=0.0,
+                    total_ms=elapsed,
+                    vector_error=None,
+                    scoped=True,
+                    retrieval_round=retrieval_round,
+                ),
+                "coverage": {
+                    "has_clause_level_evidence": False,
+                    "has_page_level_evidence": False,
+                    "needs_web_supplement": False,
+                    "reason_codes": ["invalid_authority_scope"],
+                    "notes": ["精确标准条款范围无效，已在检索前安全停止。"],
+                    "query_plan": {
+                        "normalized_query": plan.normalized_query,
+                        "intent": plan.intent,
+                        "retrieval_branch": plan.retrieval_branch,
+                        "scope": {
+                            "applied": True,
+                            "exact_authority_scope": True,
+                            "error_type": type(exc).__name__,
+                        },
+                    },
+                },
+            }
+        exact_authority_scope = bool(scope_trace.get("exact_authority_scope"))
+        if exact_authority_scope:
+            query_vector = None
+            embedding_ms = 0.0
+            vector_error = None
+            frontier = self._exact_authority_frontier(
+                scope_indices or [], scope_trace
+            )
+        else:
+            query_vector, embedding_ms, vector_error = self._embed_query(
+                semantic_query
+            )
+            fts = self.t068.t063.t029.FtsSearcher(self.fts_path, self.units)
+            try:
+                if scope_indices is not None:
+                    frontier = self._scoped_frontier(
+                        lexical_query, query_vector, scope_indices
+                    )
+                elif query_vector is not None:
+                    frontier = self.t068.retrieve_candidate_frontier(
+                        question=lexical_query,
+                        query_vector=query_vector,
+                        units=self.units,
+                        units_by_document=self.units_by_document,
+                        row_by_id=self.row_by_id,
+                        fts=fts,
+                        document_vectors=self.document_vectors,
+                    )
+                else:
+                    frontier = self._lexical_frontier(lexical_query, fts)
+            finally:
+                fts.close()
         if not frontier["candidate_order"]:
             elapsed = (perf_counter() - started) * 1000.0
+            reason_codes = list(scope_trace.get("reason_codes") or [])
+            exact_notes = []
+            if "snapshot_clause_absent" in reason_codes:
+                exact_notes.append(
+                    "用户指定的标准条款在当前已验证知识快照中不存在，已禁止回退到父条款或其他标准。"
+                )
+            if "governance_blocked" in reason_codes:
+                exact_notes.append(
+                    "用户指定的标准条款存在结构记录，但治理状态不允许作为直接证据。"
+                )
+            if "scope_filter_conflict" in reason_codes:
+                exact_notes.append(
+                    "用户指定的标准条款与其他内部检索范围冲突，已安全停止且未作泛化替代。"
+                )
             return {
                 "query": query,
                 "results": [],
@@ -735,11 +1079,14 @@ class CleanV4KnowledgeStore:
                 "coverage": {
                     "has_clause_level_evidence": False,
                     "has_page_level_evidence": False,
-                    "needs_web_supplement": True,
-                    "notes": ["本地v4知识库未命中可引用证据。"],
+                    "needs_web_supplement": not exact_authority_scope,
+                    "reason_codes": reason_codes,
+                    "notes": exact_notes or ["本地v4知识库未命中可引用证据。"],
                     "query_plan": {
                         "normalized_query": plan.normalized_query,
                         "intent": plan.intent,
+                        "retrieval_branch": plan.retrieval_branch,
+                        "scope": scope_trace,
                     },
                 },
             }
@@ -765,15 +1112,48 @@ class CleanV4KnowledgeStore:
             first_pool = frontier["candidate_order"][:FINAL_POOL_SIZE]
             candidate_order = frontier["candidate_order"]
             reservations = []
-            traces = {
-                "scoped_direct_retrieval": {"triggered": scope_indices is not None}
-            }
-        output_ids = list(dict.fromkeys(first_pool + candidate_order))[:top_k]
+            traces = (
+                {
+                    "exact_authority_scope": {
+                        "triggered": True,
+                        "requested_authority_refs": scope_trace.get(
+                            "requested_authority_refs", []
+                        ),
+                        "matched_authority_refs": scope_trace.get(
+                            "matched_authority_refs", []
+                        ),
+                        "missing_authority_refs": scope_trace.get(
+                            "missing_authority_refs", []
+                        ),
+                        "blocked_authority_refs": scope_trace.get(
+                            "blocked_authority_refs", []
+                        ),
+                        "filter_conflict_authority_refs": scope_trace.get(
+                            "filter_conflict_authority_refs", []
+                        ),
+                        "protected_ids": scope_trace.get("protected_ids", []),
+                    }
+                }
+                if exact_authority_scope
+                else {
+                    "scoped_direct_retrieval": {
+                        "triggered": scope_indices is not None
+                    }
+                }
+            )
+        output_limit = top_k
+        if exact_authority_scope:
+            output_limit = min(
+                50,
+                max(top_k, len(scope_trace.get("protected_ids") or [])),
+            )
+        output_ids = list(dict.fromkeys(first_pool + candidate_order))[:output_limit]
         lexical_ids = frontier["trace"].get("lexical_top50_ids", [])
         dense_ids = frontier["trace"].get("dense_top60_ids", [])
         lexical_set = set(lexical_ids)
         dense_set = set(dense_ids)
         reservation_set = set(reservations)
+        exact_set = set(scope_trace.get("protected_ids") or [])
         items = [
             self._result_item(
                 unit_id,
@@ -781,6 +1161,7 @@ class CleanV4KnowledgeStore:
                 lexical_set=lexical_set,
                 dense_set=dense_set,
                 reservation_set=reservation_set,
+                exact_set=exact_set,
                 include_full_text=include_full_text,
             )
             for rank, unit_id in enumerate(output_ids, 1)
@@ -792,6 +1173,19 @@ class CleanV4KnowledgeStore:
         has_clause = any(
             item.get("clause_no") or item.get("section_path") for item in items
         )
+        reason_codes = list(scope_trace.get("reason_codes") or [])
+        if "snapshot_clause_absent" in reason_codes:
+            notes.append(
+                "部分用户指定条款不在当前已验证知识快照中；仅返回已精确匹配的条款，未作泛化替代。"
+            )
+        if "governance_blocked" in reason_codes:
+            notes.append(
+                "部分用户指定条款因治理状态不能作为直接证据，未作泛化替代。"
+            )
+        if "scope_filter_conflict" in reason_codes:
+            notes.append(
+                "部分用户指定条款与其他内部检索范围冲突，未作泛化替代。"
+            )
         return {
             "query": query,
             "results": items,
@@ -808,17 +1202,27 @@ class CleanV4KnowledgeStore:
                 ),
                 "fixed20_used": int(scope_indices is None),
                 "structural_reservation_count": len(reservations),
+                "exact_clause_hits": len(exact_set & set(output_ids)),
+                "direct_evidence_hits": (
+                    len(exact_set & set(output_ids))
+                    if exact_authority_scope
+                    else 0
+                ),
             },
             "coverage": {
                 "has_clause_level_evidence": has_clause,
                 "has_page_level_evidence": any(
                     item.get("page_start") for item in items
                 ),
-                "needs_web_supplement": not bool(items),
+                "needs_web_supplement": (
+                    not bool(items) and not exact_authority_scope
+                ),
+                "reason_codes": reason_codes,
                 "notes": notes,
                 "query_plan": {
                     "normalized_query": plan.normalized_query,
                     "intent": plan.intent,
+                    "retrieval_branch": plan.retrieval_branch,
                     "lexical_query": lexical_query,
                     "semantic_query": semantic_query,
                     "structural_query": structural_question,
@@ -840,6 +1244,7 @@ class CleanV4KnowledgeStore:
         lexical_set: set[str],
         dense_set: set[str],
         reservation_set: set[str],
+        exact_set: set[str],
         include_full_text: bool,
     ) -> dict[str, Any]:
         row = self.row_by_id[unit_id]
@@ -851,6 +1256,8 @@ class CleanV4KnowledgeStore:
             hit_type.append("vector")
         if unit_id in reservation_set:
             hit_type.append("structure")
+        if unit_id in exact_set:
+            hit_type.append("exact_clause")
         if not hit_type:
             hit_type.append("structure")
         source_type, text_access = _source_access(document)
@@ -936,11 +1343,20 @@ class CleanV4KnowledgeStore:
         ):
             value = params.get(request_key)
             if value:
-                rows = [
-                    row
-                    for row in rows
-                    if str(row.get(column) or "") == str(value)
-                ]
+                if request_key == "standard_no":
+                    normalized_value = normalize_document_number(value).upper()
+                    rows = [
+                        row
+                        for row in rows
+                        if normalize_document_number(row.get(column)).upper()
+                        == normalized_value
+                    ]
+                else:
+                    rows = [
+                        row
+                        for row in rows
+                        if str(row.get(column) or "") == str(value)
+                    ]
         rows.sort(
             key=lambda row: (
                 str(row.get("standard_no") or ""),
@@ -955,6 +1371,7 @@ class CleanV4KnowledgeStore:
                 for row in rows[offset : offset + page_size]
             ],
             "pagination": {"page": page, "page_size": page_size, "total": total},
+            "knowledge_snapshot": self._knowledge_snapshot(),
         }
 
     def research_corpus(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1028,6 +1445,7 @@ class CleanV4KnowledgeStore:
             lexical_set=set(),
             dense_set=set(),
             reservation_set=set(),
+            exact_set=set(),
             include_full_text=include_full_text,
         )
 
@@ -1050,6 +1468,13 @@ class CleanV4KnowledgeStore:
 class CleanResilientV4KnowledgeStore(CleanV4KnowledgeStore):
     @staticmethod
     def _route_texts(query: str, plan: QueryPlan) -> tuple[str, str, str]:
+        if plan.scope_origin == "semantic_target" and plan.retrieval_query:
+            # The Agent launches these plans only for independent evidence
+            # targets.  Searching the unchanged parent question here would
+            # make every controlled multi-query round identical and defeats
+            # the target contract, especially during a dense-route outage.
+            target_query = plan.retrieval_query
+            return target_query, target_query, plan.structural_query or target_query
         if plan.governed_intent and plan.governed_intent != "other":
             return (
                 plan.lexical_query or plan.normalized_query or query,
@@ -1062,17 +1487,16 @@ class CleanResilientV4KnowledgeStore(CleanV4KnowledgeStore):
         query = str(payload.get("query") or "").strip()
         plan = query_plan_from_payload(query, payload.get("retrieval_plan"))
         lexical, semantic, structural = self._route_texts(query, plan)
-        status_numbers = (
-            list(plan.standard_numbers)
-            if any(marker in query for marker in STATUS_MARKERS)
-            else []
-        )
+        status_numbers = list(plan.standard_numbers) if _is_status_plan(plan) else []
         contract = {
             "query": query,
             "lexical": lexical,
             "semantic": semantic,
             "structural": structural,
             "retrieval_allowed": plan.retrieval_allowed,
+            "retrieval_branch": (
+                "status_metadata" if _is_status_plan(plan) else "body"
+            ),
             "status_numbers": status_numbers,
             "filters": payload.get("filters") or {},
             "options": payload.get("options") or {},
@@ -1097,6 +1521,9 @@ class CleanResilientV4KnowledgeStore(CleanV4KnowledgeStore):
     def _run_uncached_search(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._search_call_state.embedding_runtime = {}
         response = super().search(payload)
+        response.setdefault("coverage", {}).setdefault(
+            "knowledge_snapshot", self._knowledge_snapshot()
+        )
         embedding_runtime = dict(
             getattr(self._search_call_state, "embedding_runtime", {}) or {}
         )

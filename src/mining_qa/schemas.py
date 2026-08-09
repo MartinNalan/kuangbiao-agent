@@ -1,6 +1,13 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, EmailStr, Field, PrivateAttr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    PrivateAttr,
+    model_validator,
+)
 
 
 SourceType = Literal[
@@ -21,13 +28,134 @@ TextAccess = Literal[
     "unavailable",
 ]
 
+EvidenceReasonCode = Literal[
+    "snapshot_document_absent",
+    "snapshot_clause_absent",
+    "retrieval_miss",
+    "target_mapping_failure",
+    "structure_incomplete",
+    "governance_blocked",
+    "planner_or_reranker_error",
+    "knowledge_service_unavailable",
+    "decision_integrity_error",
+    "exhaustive_research_required",
+]
+
+NormComparisonStatus = Literal[
+    "not_applicable",
+    "equivalent",
+    "conflict_or_uncertain",
+]
+
+RecommendedActionCode = Literal[
+    "supplement_snapshot",
+    "repair_retrieval_or_mapping",
+    "repair_document_structure",
+    "resolve_governance",
+    "retry_planning_or_reranking",
+    "async_research",
+    "manual_review",
+]
+
+RecommendedActionMethod = Literal[
+    "knowledge_governance",
+    "deterministic_structure_lookup",
+    "retry_current_request",
+    "async_research",
+    "manual_review",
+]
+
+EvidenceRelationType = Literal["supports", "limits", "exception", "conflicts"]
+
+
+class AuthorityReferenceFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    standard_no: str = Field(min_length=2, max_length=100)
+    clause_no: str = Field(min_length=1, max_length=100)
+
+
+class AuthorityClauseRangeFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    standard_no: str = Field(min_length=2, max_length=100)
+    start_clause: str = Field(min_length=1, max_length=100)
+    end_clause: str = Field(min_length=1, max_length=100)
+
 
 class AskFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     domain: str | None = None
     document_types: list[str] = Field(default_factory=list)
+    standard_numbers: list[str] = Field(default_factory=list, max_length=8)
+    authority_refs: list[AuthorityReferenceFilter] = Field(
+        default_factory=list,
+        max_length=50,
+    )
+    clause_ranges: list[AuthorityClauseRangeFilter] = Field(
+        default_factory=list,
+        max_length=8,
+    )
+
+    @model_validator(mode="after")
+    def validate_authority_scope(self) -> "AskFilters":
+        # The compiler is shared with the Store so validation, normalization,
+        # range expansion and the no-Cartesian-product rule cannot drift
+        # between the public contract and retrieval execution.
+        from .authority_anchor import (
+            authority_anchor_from_filters,
+            normalize_clause_ref,
+        )
+        from .mnr_policy_allowlist import normalize_document_number
+
+        payload = {
+            "standard_numbers": self.standard_numbers,
+            "authority_refs": [
+                reference.model_dump(mode="json")
+                for reference in self.authority_refs
+            ],
+            "clause_ranges": [
+                clause_range.model_dump(mode="json")
+                for clause_range in self.clause_ranges
+            ],
+        }
+        authority_anchor_from_filters(payload)
+        self.standard_numbers = list(
+            dict.fromkeys(
+                normalize_document_number(value).upper()
+                for value in self.standard_numbers
+                if normalize_document_number(value)
+            )
+        )
+        self.authority_refs = list(
+            {
+                (
+                    normalize_document_number(reference.standard_no).upper(),
+                    normalize_clause_ref(reference.clause_no),
+                ): AuthorityReferenceFilter(
+                    standard_no=normalize_document_number(
+                        reference.standard_no
+                    ).upper(),
+                    clause_no=normalize_clause_ref(reference.clause_no),
+                )
+                for reference in self.authority_refs
+            }.values()
+        )
+        self.clause_ranges = [
+            AuthorityClauseRangeFilter(
+                standard_no=normalize_document_number(value.standard_no).upper(),
+                start_clause=normalize_clause_ref(value.start_clause),
+                end_clause=normalize_clause_ref(value.end_clause),
+            )
+            for value in self.clause_ranges
+        ]
+        return self
 
 
 class AskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     question: str = ""
     session_id: str | None = None
     clarification_id: str | None = None
@@ -36,6 +164,7 @@ class AskRequest(BaseModel):
     _retrieval_question: str | None = PrivateAttr(default=None)
     _query_plan: Any = PrivateAttr(default=None)
     _prepared_planner_result: Any = PrivateAttr(default=None)
+    _request_id: str | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def validate_question_or_clarification(self) -> "AskRequest":
@@ -58,8 +187,14 @@ class AskRequest(BaseModel):
     def prepared_planner_result(self) -> Any:
         return self._prepared_planner_result
 
+    @property
+    def request_id(self) -> str | None:
+        return self._request_id
+
 
 class EvidenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(min_length=1, max_length=4000)
     session_id: str | None = None
     filters: AskFilters = Field(default_factory=AskFilters)
@@ -87,6 +222,8 @@ class KnowledgeGapTask(BaseModel):
 class Source(BaseModel):
     document_id: str | None = None
     unit_id: str | None = None
+    retrieval_unit_id: str | None = None
+    content_unit_ids: list[str] = Field(default_factory=list)
     chunk_id: str | None = None
     title: str
     standard_no: str | None = None
@@ -137,6 +274,134 @@ class Limitations(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
+class KnowledgeSnapshot(BaseModel):
+    """Producer-owned identity of the immutable evidence runtime.
+
+    These three fields are the minimum handshake between Knowledge Service
+    and the public evidence layer.  In particular, the Agent must validate
+    the version emitted by Knowledge Service; it must never infer or repair
+    it on the producer's behalf.
+    """
+
+    evidence_runtime_id: str = Field(min_length=1)
+    corpus_snapshot_id: str = Field(min_length=1)
+    evidence_contract_version: Literal["1.1"]
+    runtime_manifest_sha256: str | None = None
+    application_version: str | None = None
+    asset_snapshot_id: str | None = None
+    algorithm_snapshot_id: str | None = None
+    retrieval_build_id: str | None = None
+    retrieval_units_sha256: str | None = None
+    fts_build_id: str | None = None
+    fts_index_sha256: str | None = None
+    vector_build_id: str | None = None
+    vector_index_sha256: str | None = None
+    structure_build_id: str | None = None
+    structure_index_sha256: str | None = None
+    decision_version: str | None = None
+    decision_sha256: str | None = None
+    runtime_import_closure_sha256: str | None = None
+    private_reference_registry_sha256: str | None = None
+
+    @model_validator(mode="after")
+    def validate_minimum_identity(self) -> "KnowledgeSnapshot":
+        if not self.evidence_runtime_id.strip():
+            raise ValueError("evidence_runtime_id must not be blank")
+        if not self.corpus_snapshot_id.strip():
+            raise ValueError("corpus_snapshot_id must not be blank")
+        return self
+
+
+class EvidenceAppliedFilters(BaseModel):
+    domain: str | None = None
+    document_types: list[str] = Field(default_factory=list)
+    standard_numbers: list[str] = Field(default_factory=list)
+    authority_refs: list[AuthorityReferenceFilter] = Field(default_factory=list)
+    clause_ranges: list[AuthorityClauseRangeFilter] = Field(default_factory=list)
+    scope_origin: Literal["none", "question", "request_filter", "merged"] = "none"
+    exact_authority_scope: bool = False
+
+
+class EvidenceRelationSide(BaseModel):
+    source_indices: list[int] = Field(default_factory=list)
+    applicability_scope: str
+    condition: str | None = None
+
+
+class EvidenceRelation(BaseModel):
+    relation: EvidenceRelationType
+    target_id: str | None = None
+    source_indices: list[int] = Field(default_factory=list)
+    comparison_dimension: str | None = None
+    applicability_scope: str | None = None
+    condition: str | None = None
+    sides: list[EvidenceRelationSide] = Field(default_factory=list)
+    governed: bool = True
+
+
+class RecommendedAction(BaseModel):
+    code: RecommendedActionCode
+    method: RecommendedActionMethod
+    reason_codes: list[EvidenceReasonCode] = Field(default_factory=list)
+    message: str
+    endpoint: str | None = None
+    blocking: bool = True
+
+
+class EvidenceReferenceModel(BaseModel):
+    # Numbered authorities use ``standard_no + clause_no``.  Official
+    # unnumbered documents (for example, a service guide) use the equally
+    # auditable ``document_id + clause_no/section_path`` locator instead.
+    standard_no: str | None = None
+    clause_no: str | None = None
+    document_id: str | None = None
+    section_path: str | None = None
+
+    @model_validator(mode="after")
+    def validate_locator(self) -> "EvidenceReferenceModel":
+        if not (
+            str(self.standard_no or "").strip()
+            or str(self.document_id or "").strip()
+        ):
+            raise ValueError("standard_no or document_id is required")
+        if not (str(self.clause_no or "").strip() or str(self.section_path or "").strip()):
+            raise ValueError("clause_no or section_path is required")
+        return self
+
+
+class EvidenceTargetCoverage(BaseModel):
+    target_id: str
+    label: str
+    required: bool = True
+    status: Literal["covered", "partial", "missing", "optional"]
+    required_refs: list[EvidenceReferenceModel] = Field(default_factory=list)
+    covered_source_indices: list[int] = Field(default_factory=list)
+    missing_refs: list[EvidenceReferenceModel] = Field(default_factory=list)
+
+
+class DocumentStructureItem(BaseModel):
+    node_id: str
+    unit_id: str | None = None
+    content_unit_ids: list[str] = Field(default_factory=list)
+    clause_no: str
+    title: str
+    parent_clause_no: str | None = None
+    level: int = Field(ge=1)
+    order: int = Field(ge=1)
+    page: int | None = Field(default=None, ge=1)
+    node_role: Literal["heading", "cross_reference", "table", "figure"] = "heading"
+
+
+class DocumentStructureResult(BaseModel):
+    document_id: str
+    standard_no: str | None = None
+    parent: str
+    expected_range: str | None = None
+    complete: bool = False
+    items: list[DocumentStructureItem] = Field(default_factory=list)
+    anomalies: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class ClarificationOption(BaseModel):
     option_id: str
     label: str
@@ -160,6 +425,7 @@ class AskResponse(BaseModel):
     answer: str
     session_id: str
     request_id: str | None = None
+    trace_id: str | None = None
     status: Literal[
         "answered",
         "insufficient_evidence",
@@ -179,13 +445,17 @@ class AskResponse(BaseModel):
     mode_recommendation_reason: str | None = None
     clarification: Clarification | None = None
     query_classification: dict[str, Any] | None = None
+    reason_codes: list[EvidenceReasonCode] = Field(default_factory=list)
+    knowledge_snapshot: KnowledgeSnapshot | None = None
+    recommended_action: RecommendedAction | None = None
 
 
 class EvidenceBundleResponse(BaseModel):
     """Answer-model-independent output from the shared governed evidence layer."""
 
-    schema_version: Literal["1.0"] = "1.0"
-    request_id: str | None = None
+    schema_version: Literal["1.1"] = "1.1"
+    request_id: str = Field(min_length=1)
+    trace_id: str = Field(min_length=1)
     session_id: str
     question: str
     retrieval_question: str
@@ -203,9 +473,32 @@ class EvidenceBundleResponse(BaseModel):
     query_classification: dict[str, Any] | None = None
     evidence_targets: list[str] = Field(default_factory=list)
     missing_evidence: list[str] = Field(default_factory=list)
+    target_coverage: list[EvidenceTargetCoverage] = Field(default_factory=list)
+    evidence_relations: list[EvidenceRelation] = Field(default_factory=list)
+    reason_codes: list[EvidenceReasonCode] = Field(default_factory=list)
+    knowledge_snapshot: KnowledgeSnapshot | None = None
+    applied_filters: EvidenceAppliedFilters | None = None
+    document_structure: DocumentStructureResult | None = None
+    norm_comparison_status: NormComparisonStatus = "not_applicable"
+    manual_review_required: bool = False
+    recommended_action: RecommendedAction | None = None
     clarification: Clarification | None = None
     quota: QuotaInfo | None = None
     quota_cost: int = 1
+
+    @model_validator(mode="after")
+    def validate_contract_snapshot(self) -> "EvidenceBundleResponse":
+        if (
+            self.knowledge_snapshot is not None
+            and self.schema_version
+            != self.knowledge_snapshot.evidence_contract_version
+        ):
+            raise ValueError(
+                "schema_version must match knowledge_snapshot.evidence_contract_version"
+            )
+        if self.status == "ready" and self.knowledge_snapshot is None:
+            raise ValueError("ready evidence requires a validated knowledge_snapshot")
+        return self
 
 
 ResearchTaskStatus = Literal[
@@ -222,6 +515,8 @@ ResearchTaskStatus = Literal[
 
 
 class ResearchTaskCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(default="", max_length=4000)
     session_id: str | None = None
     clarification_id: str | None = None
@@ -390,6 +685,7 @@ class Pagination(BaseModel):
 class StandardsResponse(BaseModel):
     items: list[StandardItem] = Field(default_factory=list)
     pagination: Pagination = Field(default_factory=Pagination)
+    knowledge_snapshot: KnowledgeSnapshot | None = None
 
 
 class KnowledgeSearchRequest(BaseModel):

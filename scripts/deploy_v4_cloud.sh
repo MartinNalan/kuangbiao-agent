@@ -3,77 +3,141 @@ set -Eeuo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLOUD_CONFIG="${CLOUD_CONFIG:-${PROJECT_ROOT}/.cloud.env}"
-MODE="${1:-deploy}"
-ROLLBACK_ID="${2:-}"
-V4_MANIFEST_REL="data/knowledge_base_v4/runtime_private/hybrid_fixed20_t094_v1/runtime_manifest.json"
-V4_MANIFEST="${PROJECT_ROOT}/${V4_MANIFEST_REL}"
-EXPECTED_RUNTIME_ID="v4-hybrid-fixed20-p1fix-t094-v1"
+MODE="${1:-}"
+RUNTIME_PROFILE=""
+ROLLBACK_ID=""
+DEPLOY_CONFIRMATION="${3:-}"
+DEPLOY_APPROVAL_FLAG="${4:-}"
+DEPLOY_APPROVAL_FILE="${5:-}"
 EXPECTED_DECISION_VERSION="t092"
 
-V4_ASSETS=(
-  "data/knowledge_base_v4/db/corpus.sqlite"
-  "data/knowledge_base_v4/retrieval_preprocessing_t088_v1/retrieval_units_v1.jsonl"
-  "data/knowledge_base_v4/runtime_private/hybrid_fixed20_t088_v1/fts.sqlite"
-  "${V4_MANIFEST_REL}"
-  "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/manifest.json"
-  "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/document_embeddings.npy"
-  "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/row_mapping.jsonl"
-  "schemas/v4_governed_concept_families_v1.json"
-)
-
 usage() {
-  echo "Usage: bash scripts/deploy_v4_cloud.sh [preflight|deploy|rollback BACKUP_ID]" >&2
+  cat >&2 <<'USAGE'
+Usage:
+  bash scripts/deploy_v4_cloud.sh preflight t094|t096
+  bash scripts/deploy_v4_cloud.sh deploy t094
+  bash scripts/deploy_v4_cloud.sh deploy t096 --confirm-t096-production-cutover \
+    --approval-file /absolute/path/to/t096-deployment-approval.json
+  bash scripts/deploy_v4_cloud.sh rollback BACKUP_ID
+
+preflight validates local immutable assets and source closure.  It does not
+change the cloud runtime.  T096 remains a local candidate unless the separate
+deploy command is explicitly authorized and completes all remote gates.
+USAGE
 }
 
 if [[ "${MODE}" != "preflight" && "${MODE}" != "deploy" && "${MODE}" != "rollback" ]]; then
   usage
   exit 2
 fi
-if [[ "${MODE}" == "rollback" && -z "${ROLLBACK_ID}" ]]; then
+if [[ "${MODE}" == "rollback" ]]; then
+  ROLLBACK_ID="${2:-}"
+  if [[ -z "${ROLLBACK_ID}" ]]; then
+    usage
+    exit 2
+  fi
+else
+  RUNTIME_PROFILE="${2:-}"
+  if [[ "${RUNTIME_PROFILE}" != "t094" && "${RUNTIME_PROFILE}" != "t096" ]]; then
+    usage
+    exit 2
+  fi
+fi
+if [[ "${MODE}" == "deploy" && "${RUNTIME_PROFILE}" == "t096" \
+  && "${DEPLOY_CONFIRMATION}" != "--confirm-t096-production-cutover" ]]; then
+  echo "T096 is a local candidate; explicit production-cutover confirmation is required." >&2
   usage
   exit 2
 fi
-if [[ ! -f "${CLOUD_CONFIG}" ]]; then
-  echo "Missing cloud configuration: ${CLOUD_CONFIG}" >&2
-  exit 1
+if [[ "${MODE}" == "deploy" && "${RUNTIME_PROFILE}" == "t096" \
+  && ( "${DEPLOY_APPROVAL_FLAG}" != "--approval-file" \
+    || -z "${DEPLOY_APPROVAL_FILE}" ) ]]; then
+  echo "T096 requires an external runtime-hash-bound deployment approval file." >&2
+  usage
+  exit 2
 fi
 
-set -a
-source "${CLOUD_CONFIG}"
-set +a
+case "${RUNTIME_PROFILE}" in
+  t094)
+    V4_MANIFEST_REL="data/knowledge_base_v4/runtime_private/hybrid_fixed20_t094_v1/runtime_manifest.json"
+    EXPECTED_RUNTIME_ID="v4-hybrid-fixed20-p1fix-t094-v1"
+    EXPECTED_DOCUMENT_COUNT=156
+    EXPECTED_RETRIEVAL_LEAF_COUNT=23250
+    V4_ASSETS=(
+      "data/knowledge_base_v4/db/corpus.sqlite"
+      "data/knowledge_base_v4/retrieval_preprocessing_t088_v1/retrieval_units_v1.jsonl"
+      "data/knowledge_base_v4/runtime_private/hybrid_fixed20_t088_v1/fts.sqlite"
+      "${V4_MANIFEST_REL}"
+      "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/manifest.json"
+      "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/document_embeddings.npy"
+      "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/row_mapping.jsonl"
+      "schemas/v4_governed_concept_families_v1.json"
+    )
+    ;;
+  t096)
+    V4_MANIFEST_REL="data/knowledge_base_v4/runtime_private/hybrid_fixed20_t096_v1/runtime_manifest.json"
+    EXPECTED_RUNTIME_ID="v4-hybrid-fixed20-structure-t096-v1"
+    EXPECTED_DOCUMENT_COUNT=156
+    EXPECTED_RETRIEVAL_LEAF_COUNT=23256
+    V4_ASSETS=(
+      "data/knowledge_base_v4/snapshots_private/t095_structure_v1/corpus.sqlite"
+      "data/knowledge_base_v4/retrieval_preprocessing_t095_v1/retrieval_units_v1.jsonl"
+      "data/knowledge_base_v4/runtime_private/hybrid_fixed20_t095_v1/fts.sqlite"
+      "${V4_MANIFEST_REL}"
+      "data/knowledge_base_v4/runtime_private/hybrid_fixed20_t096_v1/private_reference_registry.json"
+      "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t095_v1/manifest.json"
+      "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t095_v1/document_embeddings.npy"
+      "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t095_v1/row_mapping.jsonl"
+      "data/knowledge_base_v4/snapshots_private/t095_structure_v1/structure_nodes.jsonl"
+      "data/knowledge_base_v4/snapshots_private/t095_structure_v1/migration_manifest.json"
+      "schemas/v4_governed_concept_families_v1.json"
+    )
+    ;;
+esac
+V4_MANIFEST="${PROJECT_ROOT}/${V4_MANIFEST_REL:-}"
+load_cloud_config() {
+  if [[ ! -f "${CLOUD_CONFIG}" ]]; then
+    echo "Missing cloud configuration: ${CLOUD_CONFIG}" >&2
+    return 1
+  fi
 
-: "${CLOUD_HOST:?CLOUD_HOST is required}"
-: "${CLOUD_USER:?CLOUD_USER is required}"
-: "${CLOUD_SSH_PASSWORD:?CLOUD_SSH_PASSWORD is required}"
-: "${CLOUD_SSH_PORT:=22}"
-: "${CLOUD_APP_DIR:=/opt/geowiki}"
+  set -a
+  source "${CLOUD_CONFIG}"
+  set +a
 
-if [[ "${CLOUD_APP_DIR}" != "/opt/geowiki" ]]; then
-  echo "Current systemd units require CLOUD_APP_DIR=/opt/geowiki." >&2
-  exit 1
-fi
+  : "${CLOUD_HOST:?CLOUD_HOST is required}"
+  : "${CLOUD_USER:?CLOUD_USER is required}"
+  : "${CLOUD_SSH_PASSWORD:?CLOUD_SSH_PASSWORD is required}"
+  : "${CLOUD_SSH_PORT:=22}"
+  : "${CLOUD_APP_DIR:=/opt/geowiki}"
 
-export SSHPASS="${CLOUD_SSH_PASSWORD}"
-CONTROL_DIR="$(mktemp -d)"
-CONTROL_PATH="${CONTROL_DIR}/ssh-control"
-SSH=(
-  sshpass -e ssh
-  -p "${CLOUD_SSH_PORT}"
-  -o LogLevel=ERROR
-  -o StrictHostKeyChecking=accept-new
-  -o ControlMaster=auto
-  -o ControlPersist=10m
-  -o "ControlPath=${CONTROL_PATH}"
-)
-RSYNC_SSH="ssh -p ${CLOUD_SSH_PORT} -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=${CONTROL_PATH}"
-REMOTE="${CLOUD_USER}@${CLOUD_HOST}"
+  if [[ "${CLOUD_APP_DIR}" != "/opt/geowiki" ]]; then
+    echo "Current systemd units require CLOUD_APP_DIR=/opt/geowiki." >&2
+    exit 1
+  fi
 
-cleanup() {
-  ssh -p "${CLOUD_SSH_PORT}" -o LogLevel=ERROR -o "ControlPath=${CONTROL_PATH}" \
-    -O exit "${REMOTE}" >/dev/null 2>&1 || true
-  rm -rf "${CONTROL_DIR}"
+  export SSHPASS="${CLOUD_SSH_PASSWORD}"
+  CONTROL_DIR="$(mktemp -d)"
+  CONTROL_PATH="${CONTROL_DIR}/ssh-control"
+  SSH=(
+    sshpass -e ssh
+    -p "${CLOUD_SSH_PORT}"
+    -o LogLevel=ERROR
+    -o StrictHostKeyChecking=accept-new
+    -o ControlMaster=auto
+    -o ControlPersist=10m
+    -o "ControlPath=${CONTROL_PATH}"
+  )
+  RSYNC_SSH="ssh -p ${CLOUD_SSH_PORT} -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=${CONTROL_PATH}"
+  REMOTE="${CLOUD_USER}@${CLOUD_HOST}"
+
+  cleanup() {
+    ssh -p "${CLOUD_SSH_PORT}" -o LogLevel=ERROR -o "ControlPath=${CONTROL_PATH}" \
+      -O exit "${REMOTE}" >/dev/null 2>&1 || true
+    rm -rf "${CONTROL_DIR}"
+  }
+  trap cleanup EXIT
 }
-trap cleanup EXIT
 
 remote_rollback() {
   local backup_id="$1"
@@ -134,6 +198,7 @@ REMOTE
 }
 
 if [[ "${MODE}" == "rollback" ]]; then
+  load_cloud_config
   remote_rollback "${ROLLBACK_ID}"
   exit 0
 fi
@@ -151,7 +216,10 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
   exit 1
 fi
 
-"${PYTHON_BIN}" - "${PROJECT_ROOT}" "${V4_MANIFEST}" "${EXPECTED_RUNTIME_ID}" <<'PY'
+"${PYTHON_BIN}" - \
+  "${PROJECT_ROOT}" "${V4_MANIFEST}" "${EXPECTED_RUNTIME_ID}" \
+  "${RUNTIME_PROFILE}" "${MODE}" "${V4_MANIFEST_REL}" \
+  "${DEPLOY_APPROVAL_FILE}" "${V4_ASSETS[@]}" <<'PY'
 import hashlib
 import json
 import subprocess
@@ -161,25 +229,22 @@ from pathlib import Path
 root = Path(sys.argv[1])
 manifest_path = Path(sys.argv[2])
 expected_runtime_id = sys.argv[3]
+runtime_profile = sys.argv[4]
+mode = sys.argv[5]
+manifest_relative = sys.argv[6]
+approval_path_raw = sys.argv[7]
+declared_transfer_paths = set(sys.argv[8:])
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 if manifest.get("runtime_id") != expected_runtime_id:
     raise SystemExit("Unexpected v4 runtime_id")
 
-expected_artifact_paths = {
-    "data/knowledge_base_v4/db/corpus.sqlite",
-    "data/knowledge_base_v4/retrieval_preprocessing_t088_v1/retrieval_units_v1.jsonl",
-    "data/knowledge_base_v4/runtime_private/hybrid_fixed20_t088_v1/fts.sqlite",
-    "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/manifest.json",
-    "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/document_embeddings.npy",
-    "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/row_mapping.jsonl",
-    "schemas/v4_governed_concept_families_v1.json",
-}
+expected_artifact_paths = declared_transfer_paths - {manifest_relative}
 artifacts = manifest.get("artifacts")
-if not isinstance(artifacts, dict) or len(artifacts) != 7:
-    raise SystemExit("T094 must bind exactly seven accepted private assets")
+if not isinstance(artifacts, dict) or not artifacts:
+    raise SystemExit(f"{runtime_profile} must bind explicit private assets")
 artifact_paths = {str(item.get("path")) for item in artifacts.values()}
 if artifact_paths != expected_artifact_paths:
-    raise SystemExit("T094 private asset set changed")
+    raise SystemExit(f"{runtime_profile} private asset set changed")
 for label, item in artifacts.items():
     path = root / str(item["path"])
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -188,19 +253,19 @@ for label, item in artifacts.items():
 
 runtime_sources = manifest.get("runtime_sources") or {}
 if runtime_sources.get("selection") != "repository_static_python_import_closure":
-    raise SystemExit("T094 runtime-source selection policy changed")
+    raise SystemExit(f"{runtime_profile} runtime-source selection policy changed")
 if runtime_sources.get("gold_or_report_used_for_selection") is not False:
-    raise SystemExit("T094 runtime-source selection must not use Gold or reports")
+    raise SystemExit(f"{runtime_profile} runtime-source selection must not use Gold or reports")
 closure = runtime_sources.get("python_import_closure")
 if not isinstance(closure, dict):
-    raise SystemExit("T094 python_import_closure is missing")
+    raise SystemExit(f"{runtime_profile} python_import_closure is missing")
 files = closure.get("files")
 if not isinstance(files, dict) or not files:
-    raise SystemExit("T094 python_import_closure.files is missing")
+    raise SystemExit(f"{runtime_profile} python_import_closure.files is missing")
 if closure.get("file_count") != len(files):
-    raise SystemExit("T094 python_import_closure file_count mismatch")
+    raise SystemExit(f"{runtime_profile} python_import_closure file_count mismatch")
 if any(str(relative).startswith("scripts/") for relative in files):
-    raise SystemExit("T094 production closure must contain scripts=0")
+    raise SystemExit(f"{runtime_profile} production closure must contain scripts=0")
 forbidden_stores = {
     "src/mining_qa/v4_retrieval_store_t090.py",
     "src/mining_qa/v4_retrieval_store_t092.py",
@@ -208,22 +273,22 @@ forbidden_stores = {
 reached_forbidden = forbidden_stores.intersection(files)
 if reached_forbidden:
     raise SystemExit(
-        "T094 production closure reached a T090/T092 Store: "
+        f"{runtime_profile} production closure reached a T090/T092 Store: "
         + ", ".join(sorted(reached_forbidden))
     )
 for relative, expected_sha256 in files.items():
     relative = str(relative)
     relative_path = Path(relative)
     if relative_path.is_absolute() or relative_path.as_posix() != relative:
-        raise SystemExit(f"Invalid T094 closure path: {relative}")
+        raise SystemExit(f"Invalid {runtime_profile} closure path: {relative}")
     path = (root / relative_path).resolve()
     try:
         path.relative_to(root.resolve())
     except ValueError as exc:
-        raise SystemExit(f"T094 closure path escapes project: {relative}") from exc
+        raise SystemExit(f"{runtime_profile} closure path escapes project: {relative}") from exc
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     if digest != expected_sha256:
-        raise SystemExit(f"Local T094 closure hash mismatch: {relative}")
+        raise SystemExit(f"Local {runtime_profile} closure hash mismatch: {relative}")
     subprocess.run(
         ["git", "ls-files", "--error-unmatch", "--", relative],
         cwd=root,
@@ -242,21 +307,57 @@ def canonical_sha256(value):
     return hashlib.sha256(encoded).hexdigest()
 
 if closure.get("bundle_sha256") != canonical_sha256(files):
-    raise SystemExit("T094 python_import_closure bundle_sha256 mismatch")
+    raise SystemExit(f"{runtime_profile} python_import_closure bundle_sha256 mismatch")
 closure_body = dict(closure)
 declared_closure_sha256 = closure_body.pop("closure_sha256", None)
 if declared_closure_sha256 != canonical_sha256(closure_body):
-    raise SystemExit("T094 python_import_closure closure_sha256 mismatch")
+    raise SystemExit(f"{runtime_profile} python_import_closure closure_sha256 mismatch")
 
 sys.path.insert(0, str(root / "src"))
-from mining_qa.v4_runtime_t094_contract import (  # noqa: E402
-    validate_t094_runtime_import_closure,
-)
+if runtime_profile == "t094":
+    from mining_qa.v4_runtime_t094_contract import validate_t094_runtime_import_closure
 
-validated = validate_t094_runtime_import_closure(closure, root)
+    validated = validate_t094_runtime_import_closure(closure, root)
+elif runtime_profile == "t096":
+    from mining_qa.v4_runtime_t096_contract import validate_t096_runtime_import_closure
+
+    validated = validate_t096_runtime_import_closure(closure, root)
+else:  # pragma: no cover - guarded by the shell profile parser
+    raise SystemExit("unsupported runtime profile")
 if validated != closure:
-    raise SystemExit("T094 import closure recomputation mismatch")
-print("local_t094_assets_import_closure_and_git_tracking=verified")
+    raise SystemExit(f"{runtime_profile} import closure recomputation mismatch")
+
+if mode == "deploy" and runtime_profile == "t096":
+    from mining_qa.deployment_approval import (
+        DeploymentApprovalError,
+        validate_t096_deployment_approval,
+    )
+
+    approval_path = Path(approval_path_raw).expanduser().resolve()
+    try:
+        approval_relative = approval_path.relative_to(root.resolve())
+    except ValueError:
+        approval_relative = None
+    if approval_relative is not None:
+        tracked = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", approval_relative.as_posix()],
+            cwd=root,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if tracked.returncode == 0:
+            raise SystemExit("T096 deployment approval must not be Git-tracked")
+    try:
+        approval = validate_t096_deployment_approval(
+            approval_path,
+            runtime_id=expected_runtime_id,
+            runtime_manifest_path=manifest_path,
+        )
+    except DeploymentApprovalError as error:
+        raise SystemExit(str(error)) from error
+    print(f"t096_deployment_approval_sha256={approval.record_sha256}")
+print(f"local_{runtime_profile}_assets_import_closure_and_git_tracking=verified")
 PY
 
 if [[ "${MODE}" == "preflight" ]]; then
@@ -264,6 +365,31 @@ if [[ "${MODE}" == "preflight" ]]; then
   echo "runtime_id=${EXPECTED_RUNTIME_ID}"
   exit 0
 fi
+
+# Deployment transfers the current bytes of every Git-tracked production
+# path, not the bytes from HEAD. Refuse a cutover when a tracked production
+# file is staged or modified so an unrelated local edit cannot ride along
+# merely because its path already exists in Git. Untracked files remain
+# outside the transfer set; the runtime-closure gate above has already proved
+# that every required runtime file is tracked.
+DEPLOY_TRACKED_SCOPE=(
+  src scripts deploy web schemas requirements.txt pyproject.toml
+)
+if ! git -C "${PROJECT_ROOT}" diff --quiet -- "${DEPLOY_TRACKED_SCOPE[@]}" \
+  || ! git -C "${PROJECT_ROOT}" diff --cached --quiet -- "${DEPLOY_TRACKED_SCOPE[@]}"; then
+  echo "Deployment requires a clean Git-tracked production scope." >&2
+  git -C "${PROJECT_ROOT}" status --short -- "${DEPLOY_TRACKED_SCOPE[@]}" >&2
+  exit 1
+fi
+
+DEPLOY_APPROVAL_SHA256=""
+if [[ "${RUNTIME_PROFILE}" == "t096" ]]; then
+  DEPLOY_APPROVAL_SHA256="$(sha256sum -- "${DEPLOY_APPROVAL_FILE}" | awk '{print $1}')"
+fi
+
+# Credentials and network state are needed only after the complete local
+# profile, asset, authorization and import-closure gate has passed.
+load_cloud_config
 
 DEPLOY_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP_CREATED=false
@@ -385,18 +511,23 @@ REMOTE
 
 "${SSH[@]}" "${REMOTE}" bash -s -- \
   "${CLOUD_APP_DIR}" "${V4_MANIFEST_REL}" \
-  "${EXPECTED_RUNTIME_ID}" "${EXPECTED_DECISION_VERSION}" <<'REMOTE'
+  "${EXPECTED_RUNTIME_ID}" "${EXPECTED_DECISION_VERSION}" \
+  "${RUNTIME_PROFILE}" "${EXPECTED_DOCUMENT_COUNT}" \
+  "${EXPECTED_RETRIEVAL_LEAF_COUNT}" <<'REMOTE'
 set -Eeuo pipefail
 app="$1"
 manifest_rel="$2"
 expected_runtime_id="$3"
 expected_decision_version="$4"
+runtime_profile="$5"
+expected_document_count="$6"
+expected_retrieval_leaf_count="$7"
 if [[ "$(id -u)" -eq 0 ]]; then sudo_cmd=(); else sudo_cmd=(sudo); fi
 "${app}/.venv/bin/pip" install --disable-pip-version-check --timeout 60 --retries 5 -r "${app}/requirements.txt" >/dev/null
 chown -R kuangbiao:kuangbiao "${app}/src" "${app}/scripts" "${app}/deploy" "${app}/web" "${app}/schemas" "${app}/data/knowledge_base_v4"
 find "${app}/data/knowledge_base_v4" -type d -exec chmod 700 {} +
 find "${app}/data/knowledge_base_v4" -type f -exec chmod 600 {} +
-python3 - "${app}" "${manifest_rel}" "${expected_runtime_id}" <<'PY'
+python3 - "${app}" "${manifest_rel}" "${expected_runtime_id}" "${runtime_profile}" <<'PY'
 import hashlib
 import json
 import sys
@@ -405,25 +536,14 @@ from pathlib import Path
 root = Path(sys.argv[1])
 manifest_path = root / sys.argv[2]
 expected_runtime_id = sys.argv[3]
+runtime_profile = sys.argv[4]
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 if manifest.get("runtime_id") != expected_runtime_id:
     raise SystemExit("Unexpected remote v4 runtime_id")
 
-expected_artifact_paths = {
-    "data/knowledge_base_v4/db/corpus.sqlite",
-    "data/knowledge_base_v4/retrieval_preprocessing_t088_v1/retrieval_units_v1.jsonl",
-    "data/knowledge_base_v4/runtime_private/hybrid_fixed20_t088_v1/fts.sqlite",
-    "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/manifest.json",
-    "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/document_embeddings.npy",
-    "data/knowledge_base_v4/embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/row_mapping.jsonl",
-    "schemas/v4_governed_concept_families_v1.json",
-}
 artifacts = manifest.get("artifacts")
-if not isinstance(artifacts, dict) or len(artifacts) != 7:
-    raise SystemExit("Remote T094 must bind exactly seven accepted private assets")
-artifact_paths = {str(item.get("path")) for item in artifacts.values()}
-if artifact_paths != expected_artifact_paths:
-    raise SystemExit("Remote T094 private asset set changed")
+if not isinstance(artifacts, dict) or not artifacts:
+    raise SystemExit(f"Remote {runtime_profile} private assets are missing")
 for label, item in artifacts.items():
     path = root / str(item["path"])
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -432,19 +552,19 @@ for label, item in artifacts.items():
 
 runtime_sources = manifest.get("runtime_sources") or {}
 if runtime_sources.get("selection") != "repository_static_python_import_closure":
-    raise SystemExit("Remote T094 runtime-source selection policy changed")
+    raise SystemExit(f"Remote {runtime_profile} runtime-source selection policy changed")
 if runtime_sources.get("gold_or_report_used_for_selection") is not False:
-    raise SystemExit("Remote T094 runtime-source selection must not use Gold or reports")
+    raise SystemExit(f"Remote {runtime_profile} runtime-source selection must not use Gold or reports")
 closure = runtime_sources.get("python_import_closure")
 if not isinstance(closure, dict):
-    raise SystemExit("Remote T094 python_import_closure is missing")
+    raise SystemExit(f"Remote {runtime_profile} python_import_closure is missing")
 files = closure.get("files")
 if not isinstance(files, dict) or not files:
-    raise SystemExit("Remote T094 python_import_closure.files is missing")
+    raise SystemExit(f"Remote {runtime_profile} python_import_closure.files is missing")
 if closure.get("file_count") != len(files):
-    raise SystemExit("Remote T094 python_import_closure file_count mismatch")
+    raise SystemExit(f"Remote {runtime_profile} python_import_closure file_count mismatch")
 if any(str(relative).startswith("scripts/") for relative in files):
-    raise SystemExit("Remote T094 production closure must contain scripts=0")
+    raise SystemExit(f"Remote {runtime_profile} production closure must contain scripts=0")
 forbidden_stores = {
     "src/mining_qa/v4_retrieval_store_t090.py",
     "src/mining_qa/v4_retrieval_store_t092.py",
@@ -452,22 +572,22 @@ forbidden_stores = {
 reached_forbidden = forbidden_stores.intersection(files)
 if reached_forbidden:
     raise SystemExit(
-        "Remote T094 closure reached a T090/T092 Store: "
+        f"Remote {runtime_profile} closure reached a T090/T092 Store: "
         + ", ".join(sorted(reached_forbidden))
     )
 for relative, expected_sha256 in files.items():
     relative = str(relative)
     relative_path = Path(relative)
     if relative_path.is_absolute() or relative_path.as_posix() != relative:
-        raise SystemExit(f"Invalid remote T094 closure path: {relative}")
+        raise SystemExit(f"Invalid remote {runtime_profile} closure path: {relative}")
     path = (root / relative_path).resolve()
     try:
         path.relative_to(root.resolve())
     except ValueError as exc:
-        raise SystemExit(f"Remote T094 closure path escapes project: {relative}") from exc
+        raise SystemExit(f"Remote {runtime_profile} closure path escapes project: {relative}") from exc
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     if digest != expected_sha256:
-        raise SystemExit(f"Remote T094 closure hash mismatch: {relative}")
+        raise SystemExit(f"Remote {runtime_profile} closure hash mismatch: {relative}")
 
 def canonical_sha256(value):
     encoded = json.dumps(
@@ -479,21 +599,26 @@ def canonical_sha256(value):
     return hashlib.sha256(encoded).hexdigest()
 
 if closure.get("bundle_sha256") != canonical_sha256(files):
-    raise SystemExit("Remote T094 python_import_closure bundle_sha256 mismatch")
+    raise SystemExit(f"Remote {runtime_profile} python_import_closure bundle_sha256 mismatch")
 closure_body = dict(closure)
 declared_closure_sha256 = closure_body.pop("closure_sha256", None)
 if declared_closure_sha256 != canonical_sha256(closure_body):
-    raise SystemExit("Remote T094 python_import_closure closure_sha256 mismatch")
+    raise SystemExit(f"Remote {runtime_profile} python_import_closure closure_sha256 mismatch")
 
 sys.path.insert(0, str(root / "src"))
-from mining_qa.v4_runtime_t094_contract import (  # noqa: E402
-    validate_t094_runtime_import_closure,
-)
+if runtime_profile == "t094":
+    from mining_qa.v4_runtime_t094_contract import validate_t094_runtime_import_closure
 
-validated = validate_t094_runtime_import_closure(closure, root)
+    validated = validate_t094_runtime_import_closure(closure, root)
+elif runtime_profile == "t096":
+    from mining_qa.v4_runtime_t096_contract import validate_t096_runtime_import_closure
+
+    validated = validate_t096_runtime_import_closure(closure, root)
+else:  # pragma: no cover - guarded by the shell profile parser
+    raise SystemExit("unsupported runtime profile")
 if validated != closure:
-    raise SystemExit("Remote T094 import closure recomputation mismatch")
-print("remote_t094_assets_and_import_closure=verified")
+    raise SystemExit(f"Remote {runtime_profile} import closure recomputation mismatch")
+print(f"remote_{runtime_profile}_assets_and_import_closure=verified")
 PY
 sudo -u kuangbiao env \
   PYTHONPATH="${app}/src" \
@@ -501,7 +626,10 @@ sudo -u kuangbiao env \
   V4_RUNTIME_MANIFEST="${app}/${manifest_rel}" \
   V4_CANDIDATE_DB_PATH="${app}/data/knowledge_base_v4/runtime_private/candidates.sqlite" \
   TECHNICAL_SUFFICIENCY_DECISION_VERSION="${expected_decision_version}" \
-  "${app}/.venv/bin/python" - "${expected_runtime_id}" "${expected_decision_version}" <<'PY'
+  "${app}/.venv/bin/python" - \
+    "${expected_runtime_id}" "${expected_decision_version}" \
+    "${expected_document_count}" "${expected_retrieval_leaf_count}" \
+    "${runtime_profile}" <<'PY'
 import sys
 
 from mining_qa.config import get_settings
@@ -509,13 +637,16 @@ from mining_qa import knowledge_service
 
 expected_runtime_id = sys.argv[1]
 expected_decision_version = sys.argv[2]
+expected_document_count = int(sys.argv[3])
+expected_retrieval_leaf_count = int(sys.argv[4])
+runtime_profile = sys.argv[5]
 health = knowledge_service.store.health()
 expected = {
     "runtime_version": "v4",
     "runtime_id": expected_runtime_id,
-    "document_count": 156,
-    "retrieval_leaf_count": 23250,
-    "vector_count": 23250,
+    "document_count": expected_document_count,
+    "retrieval_leaf_count": expected_retrieval_leaf_count,
+    "vector_count": expected_retrieval_leaf_count,
     "ann_available": False,
     "kg_entity_count": 0,
     "kg_relation_count": 0,
@@ -527,19 +658,24 @@ if not health.get("query_embedding_ready"):
     raise SystemExit("v4 query embedding is not configured")
 if get_settings().technical_sufficiency_decision_version != expected_decision_version:
     raise SystemExit("technical-sufficiency Decision version mismatch")
-print("remote_t094_store_preflight=passed")
+print(f"remote_{runtime_profile}_store_preflight=passed")
 PY
 REMOTE
 
 "${SSH[@]}" "${REMOTE}" bash -s -- \
   "${CLOUD_APP_DIR}" "${V4_MANIFEST_REL}" \
-  "${EXPECTED_RUNTIME_ID}" "${EXPECTED_DECISION_VERSION}" "${DEPLOY_ID}" <<'REMOTE'
+  "${EXPECTED_RUNTIME_ID}" "${EXPECTED_DECISION_VERSION}" "${DEPLOY_ID}" \
+  "${RUNTIME_PROFILE}" "${EXPECTED_DOCUMENT_COUNT}" \
+  "${EXPECTED_RETRIEVAL_LEAF_COUNT}" <<'REMOTE'
 set -Eeuo pipefail
 app="$1"
 manifest_rel="$2"
 expected_runtime_id="$3"
 expected_decision_version="$4"
 deploy_id="$5"
+runtime_profile="$6"
+expected_document_count="$7"
+expected_retrieval_leaf_count="$8"
 if [[ "$(id -u)" -eq 0 ]]; then sudo_cmd=(); else sudo_cmd=(sudo); fi
 python3 - "${app}/.env" "${app}/${manifest_rel}" "${expected_decision_version}" <<'PY'
 import os
@@ -616,7 +752,7 @@ expected = {
 for key, value in expected.items():
     if values.get(key) != value:
         raise SystemExit(f"runtime setting mismatch: {key}")
-print("t094_runtime_switches=passed")
+print("v4_runtime_switches=passed")
 PY
 chown kuangbiao:kuangbiao "${app}/.env"
 install -m 0644 "${app}/deploy/systemd/kuangbiao-kb.service" /etc/systemd/system/kuangbiao-kb.service
@@ -627,21 +763,26 @@ for _ in $(seq 1 45); do
   if curl --fail --silent --max-time 3 http://127.0.0.1:18081/knowledge/health >/dev/null; then break; fi
   sleep 2
 done
-python3 - "${expected_runtime_id}" <<'PY'
+python3 - \
+  "${expected_runtime_id}" "${expected_document_count}" \
+  "${expected_retrieval_leaf_count}" "${runtime_profile}" <<'PY'
 import json
 import sys
 import urllib.request
 
 expected_runtime_id = sys.argv[1]
+expected_document_count = int(sys.argv[2])
+expected_retrieval_leaf_count = int(sys.argv[3])
+runtime_profile = sys.argv[4]
 with urllib.request.urlopen("http://127.0.0.1:18081/knowledge/health", timeout=5) as response:
     health = json.load(response)
 expected = {
     "status": "ok",
     "runtime_version": "v4",
     "runtime_id": expected_runtime_id,
-    "document_count": 156,
-    "retrieval_leaf_count": 23250,
-    "vector_count": 23250,
+    "document_count": expected_document_count,
+    "retrieval_leaf_count": expected_retrieval_leaf_count,
+    "vector_count": expected_retrieval_leaf_count,
     "ann_available": False,
     "ann_count": 0,
     "kg_entity_count": 0,
@@ -652,7 +793,7 @@ for key, value in expected.items():
         raise SystemExit(f"v4 KB health mismatch: {key}")
 if not health.get("query_embedding_ready"):
     raise SystemExit("v4 query embedding is not ready")
-print("v4_kb_health=passed")
+print(f"v4_kb_health_{runtime_profile}=passed")
 PY
 "${sudo_cmd[@]}" systemctl restart kuangbiao-api.service
 for _ in $(seq 1 45); do
@@ -710,3 +851,6 @@ trap - ERR
 echo "deployment_status=complete"
 echo "backup_id=${DEPLOY_ID}"
 echo "runtime_id=${EXPECTED_RUNTIME_ID}"
+if [[ -n "${DEPLOY_APPROVAL_SHA256}" ]]; then
+  echo "deployment_approval_sha256=${DEPLOY_APPROVAL_SHA256}"
+fi

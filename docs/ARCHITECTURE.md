@@ -4,11 +4,11 @@
 
 ![geowiki 3.2.0 与 v4 检索运行时](SYSTEM_ARCHITECTURE_DIAGRAM.svg)
 
-本文描述当前应用代码和最近一次验收通过的生产架构。应用版本为 `3.2.0`，生产知识与检索运行时为 `v4-hybrid-fixed20-p1fix-t094-v1`。v3 仅保留为回滚资产；当前 v4 不使用 ANN 或知识图谱。
+本文同时区分“已部署生产”和“本地候选”。应用版本为`3.2.0`，已部署的私有/云端生产知识与检索运行时仍为`v4-hybrid-fixed20-p1fix-t094-v1`；已通过独立本地验收的复测候选为`v4-hybrid-fixed20-structure-t096-v1`，Manifest SHA-256为`60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`。当前T096工作树已修改T094导入闭包内的源码，不能直接重部署T094；回滚到T094必须使用T096部署前创建的完整`BACKUP_ID`，或独立冻结并通过哈希验证的T094发布包。T096尚未获得Git整理、云端激活、服务重启或部署授权。v3仅保留为更早的灾难恢复资产；当前两套v4运行时都不使用ANN或知识图谱。
 
 示意图强调组件边界，综合研究分支的连线是逻辑摘要；实际浏览器路由在知识库检索前完成。直接查证进入 v4 fixed-20 检索，综合研究则先持久化异步任务再执行受控的逐文件检索。
 
-T094 把已接受的 fixed-20 检索算法抽取为包内生产模块，生产导入闭包不再触达历史 A/B、Gold 或旧 T090/T092 Store；运行时 Manifest 对完整导入闭包逐文件哈希。T092 的共享、版本化、失败关闭 `TechnicalSufficiencyDecision` 语义保持不变；T085 的 Schema 前移和统一问题理解/检索规划继续生效，旧部署快照仍作为回滚路径保留。
+T094把已接受的fixed-20检索算法抽取为包内生产模块，生产导入闭包不再触达历史A/B、Gold或旧T090/T092 Store；运行时Manifest对完整导入闭包逐文件哈希。T095从T094只读副本重建结构语料、检索叶、FTS、向量、row mapping和结构索引。T096复用这些T095知识资产，但用新的运行时身份绑定复测修复后的Evidence边界、私有引用注册表和完整Python导入闭包；它不原位改写T094或T095 Manifest。T092共享、版本化、失败关闭的`TechnicalSufficiencyDecision`语义保持不变，旧部署快照仍作为回滚路径保留。
 
 ## 1. 系统边界
 
@@ -22,10 +22,12 @@ Browser / QA API client / downstream evidence client
        -> Private Knowledge API :18081
             -> v4 corpus SQLite
             -> independent FTS5 index
-            -> 23,250 retrieval leaves
-            -> 23,250 x 1024 Qwen document-vector matrix
+            -> production T094: 23,250 retrieval leaves
+            -> production T094: 23,250 x 1024 Qwen document-vector matrix
             -> v4-only candidate staging SQLite
 ```
+
+本地T096候选复用T095的156文档、3,645页、20,676内容单元和24,174个检索行，其中23,256个可检索并具有23,256×1,024的Qwen向量；这些数字不得解释为已经替换云端T094。
 
 - 公网只访问 Nginx 和公共应用 API。
 - `/knowledge/*` 只监听服务器回环地址，Nginx 对公网固定返回 404。
@@ -43,7 +45,13 @@ Browser / QA API client / downstream evidence client
 
 用户不再手工选择“普通/深度模式”。浏览器 Session 统一调用 `POST /api/ask`：明确问题直接查证；跨文件比较、完整性核验等复杂问题由后端自动创建异步研究任务。用户 API Key 调用 `/api/ask` 时继续保持同步答案合同；需要异步综合研究的外部客户端显式调用 `/api/research/tasks`。
 
-下游 Agent 调用 `POST /api/evidence` 获取结构化证据包。该接口不调用最终答案模型，不返回 `answer` 字段，也不允许调用者访问私有 `/knowledge/*`。调用者只有在 `status=ready` 且 `answerable=true` 时才能基于返回的 `sources` 组织结论；`missing_evidence` 非空或证据不足时必须停止自动作出规范性结论。
+下游 Agent 调用 `POST /api/evidence` 获取 Evidence Schema 1.1 结构化证据包。该接口不调用最终答案模型，不返回 `answer` 字段，也不允许调用者访问私有 `/knowledge/*`。`status=ready && answerable=true`是目标完整性的必要条件；无人值守组织规范结论还必须满足`manual_review_required=false`。`missing_evidence`非空、`target_coverage`存在必需目标未覆盖、证据不足或规范比较需要人工复核时，调用方必须停止自动裁决。
+
+Evidence公开请求可以使用受验证的`standard_numbers`、成对`authority_refs`和同一直接父节点内的`clause_ranges`。这些是硬范围而非排名提示；与问题中明确标准/条款冲突时返回HTTP 409，未知字段和非法范围在进入检索前返回HTTP 422。响应通过`applied_filters`回显规范化后的实际范围，任何下游Agent都不得假定一个未回显的过滤已经生效。
+
+`POST /api/evidence`和`POST /api/research/tasks`在应用SQLite中实现可选的24小时幂等合同。幂等记录以认证身份、端点和键哈希隔离，并绑定规范化请求体哈希；重放原响应不再次调用模型、扣留配额或创建/调度任务。同键异请求和仍在执行的并发重复都以HTTP 409失败关闭。数据库只保存`Idempotency-Key`的SHA-256，不保存键明文。
+
+Evidence 的`session_id`只用于调用方关联和回显，不读取会话历史，也不保存可选择的澄清状态。下游 Agent 必须每次发送完整、独立的问题。与此不同，注册账号调用`/api/ask`时，`session_id`是持久化会话标识，服务端可以读取最近的用户问题辅助理解追问。
 
 公共 API 负责：
 
@@ -60,7 +68,9 @@ Browser / QA API client / downstream evidence client
 
 ```text
 Request
-  -> authentication and rate limit
+  -> authentication and strict request schema
+  -> optional persisted idempotency claim or completed-response replay
+  -> rate limit
   -> low-cost domain gate
        -> out of scope: fixed refusal, no retrieval and no quota use
   -> current question + at most 4 recent user questions
@@ -73,6 +83,9 @@ Request
        -> comprehensive research: reserve 3 units and create async task
      API-key /api/ask: retain synchronous answer contract
   -> private v4 retrieval and evidence review
+       -> explicit standard + clause: deterministic paired leaf lookup
+       -> document outline: governed single-document subtree enumeration
+       -> ordinary question: hybrid candidate retrieval and evidence review
   -> /api/ask: grounded answer or insufficient-evidence result
      /api/evidence: governed evidence bundle without answer synthesis
   -> quota settlement, trace and optional bounded shadow observation
@@ -84,7 +97,7 @@ Request
 
 ## 4. v4 私有知识与检索运行时
 
-当前运行时固定到经过哈希验证的私有资产：
+已部署生产T094固定到经过哈希验证的私有资产：
 
 - 156 份文档；
 - 3,645 个页面/非物理来源记录；
@@ -110,11 +123,44 @@ original / governed lexical and semantic query routes
 
 关键词和向量是并行路线，不是先后级联，也不取交集。查询 Embedding 使用独立短超时、最多一次重试、SHA-256 键控内存缓存和 single-flight 合并；向量调用失败时安全退回关键词路线。当前对 23,250 行矩阵执行精确余弦搜索，没有 ANN 索引，也没有知识图谱实体或关系参与召回。
 
-结构保留只补充同一表格、明确编号条款族或受控章节中的必要证据。父级导航节点不可直接引用，最终答案仍必须落到可引用的叶节点、条款、表格行或官方来源记录。
+本地T096候选的检索算法不变，复用T095的20,676个内容单元、24,174个检索行、23,256个可检索行、23,256行FTS、23,256×1,024向量和297个受治理结构节点。T096仍执行精确余弦，不引入ANN或知识图谱；本轮改变的是Evidence边界和运行源码闭包。当前不可变本地验收身份由Git忽略的最终Manifest `60086652...c015236`及验收记录确定，绑定63文件import closure `4344cd06...ef7578`；连续两次Manifest重放字节一致。进入闭包的源码发生变化后，该Manifest/closure哈希立即失效，不能继续被文档或部署配置引用。
+
+T096没有继承T095的历史结论，而是在最终完整导入闭包下重新通过420/420扩展测试、400/400生产基线核心测试、默认零覆盖启动和40/40正式量化。量化覆盖70/70必需目标，错误标准替代0%，6.5.3精确定位10/10，C.1—C.15完整/唯一/顺序各10/10，配额40/40；禁联网固定回归的P95墙钟191.073 ms、`knowledge_ms` 162.366 ms。这组本地数值不代表包含外部模型或查询Embedding调用的云端端到端性能，也不构成部署授权。
+
+结构保留只补充同一表格、明确编号条款族或受控章节中的必要证据。父级导航节点不可直接引用，最终答案仍必须落到可引用的叶节点、条款、表格行或官方来源记录。用户明确给出已核验标准号和条款号时，内部使用成对`standard_no + clause_no`精确路由，绕过Embedding、FTS、RRF和MMR；缺少精确leaf时返回`snapshot_clause_absent`，不得用父条款或其他标准泛化替代。
+
+T096复用的T095结构治理不会对正文执行全局“删除点后空格”。解析器只对行首结构编号候选进行受控规范化，例如将`C. 10`、全角点号和同类OCR形式归一为结构元数据`C.10`，随后再判定`heading`、`cross_reference`、`table`或`figure`角色。原始正文、原始哈希和可见引文保持不变，正文中的“参见C.15”只能形成交叉引用，不能伪造第二个标题节点。T096在这些只读私有资产之上重新绑定修复后的运行代码，不会原地修改T094生产资产。
 
 ## 5. 证据审查与回答
 
-直接问答与结构化证据接口只有一套证据生成实现。问题理解、T085 统一检索规划、权威锚点校验、检索、重排、最多一次缺口补检、来源裁剪和充分性判断均在共享层完成；不得为 `/api/evidence` 另建一套排序或证据规则。结构化来源包含可用的文档、内容单元和检索叶标识，以及标准号、条款、页码、短引文、检索路线和治理状态。
+直接问答与结构化证据接口只有一套证据生成实现。问题理解、统一检索规划、权威锚点校验、检索、重排、最多一次缺口补检、来源裁剪和充分性判断均在共享层完成；不得为`/api/evidence`另建一套排序或证据规则。结构化来源包含可用的文档、内容单元和检索叶标识，以及标准号、条款、页码、短引文、检索路线和治理状态。
+
+Evidence Schema 1.1把“存在条款级证据”和“全部证据目标完整”分成两个判断：
+
+```text
+auditable direct Source exists
+  -> limitations.has_clause_level_evidence = true
+
+all required target_id values covered after final Source filtering
+and non-empty knowledge_snapshot
+  -> status = ready, answerable = true
+```
+
+`has_clause_level_evidence=true`不能单独放行。`target_coverage`使用稳定的请求内`target_id`绑定最终`Source`，并保留成对的标准号/条款号引用、已覆盖来源索引和缺失引用。显示用中文标签不参与可靠绑定。
+
+Schema 1.1保留旧`unit_id`的检索叶语义，同时新增明确的`retrieval_unit_id`和`content_unit_ids`：前者用于定位检索叶，后者用于追溯一个或多个真实内容单元。跨页或组合检索叶不要求两类ID相同。`ready`证据包的每个公开`Source`都必须具有文档ID、检索与内容定位、条款或路径、直接引文、可读正文、服务准入状态和现行/有效状态。未治理背景、元数据和不可读正文可用于内部发现或诊断，但必须在`ready`边界前剥离，不得混入公开`sources`。
+
+证据引用不强制所有材料具有标准号：有编号文件使用`standard_no + clause_no/section_path`，无编号官方材料使用稳定`document_id + clause_no/section_path`。两类合同都要求“文档定位＋内部位置定位”；标题、URL或引文不能单独覆盖目标。公开`authority_refs`仍只表达有编号文件的成对精确范围，不为无编号材料伪造编号。真实无编号定位保存在Git忽略的私有reference registry中，公开规划器只使用语义别名。T096 registry治理2个别名、4个引用，并与Manifest、corpus和retrieval快照双向绑定；准确哈希从当前Manifest/响应读取，任何缺失、重复、数量或哈希漂移都在检索前失败关闭。
+
+最小`knowledge_snapshot`必须由Knowledge Service原样声明非空的`evidence_runtime_id`、`corpus_snapshot_id`和`evidence_contract_version="1.1"`；Agent不得推断、补写或覆盖合同版本。扩展字段继续绑定`runtime_manifest_sha256`、应用版本、资产和算法快照、retrieval/FTS/vector/structure各自的build ID与SHA-256、确定性决策版本与SHA-256、运行时import closure SHA-256，以及`private_reference_registry_sha256`。没有参与当前运行时的资产字段可以为空，T096参与的结构和私有引用等资产必须非空。任一轮缺少最小字段、返回未知版本，或同一证据包的runtime/corpus/contract payload不一致，都必须在结论生成前失败关闭并报告决策完整性错误。
+
+`request_id`由公共API生成，`trace_id`由Agent/检索审计生成；两者共同写入响应、usage和trace，使一次调用可双向追溯。内部trace同时记录领域门版本与原因、权威锚点、实际生效过滤、目标与最终来源映射、不足原因、结构异常、知识快照及阶段耗时；公网响应只暴露脱敏合同字段，不记录或返回密钥。`request_id`和`trace_id`都不是幂等键；幂等只接受调用方单独提供的`Idempotency-Key`，重放保留原始request/trace ID。
+
+Evidence不足原因通过脱敏`reason_codes`区分文档缺失、精确条款缺失、召回缺失、目标映射失败、结构不完整、治理阻断、规划/重排错误、知识服务不可用、决策完整性错误和同步检索无法证明全库穷尽。公共Ask/Evidence读主链对所有这些状态都保持无副作用：不隐式联网、不写候选、不创建持久化缺口任务。快照确认文档或条款缺失时返回`supplement_snapshot`治理建议；其他错误进入对应的检索、结构、治理、重试或异步研究建议通道。`recommended_action`以`code/method/reason_codes/message/endpoint/blocking`给出下一安全动作，但不会替调用方自动执行；持久化补库只能由另行授权且具备独立幂等合同的治理工作流创建。
+
+`evidence_relations`在最终Source索引空间内表达证据关系：`supports`来自已审计target覆盖，`limits/exception`来自受治理目标角色。`conflicts`只接受完整审批的证明：必须绑定当前corpus快照，具有证明ID、审批状态、比较维度和至少两个独立适用范围侧；每个引用还要同时通过规范位置与不可变资产的双定位，并校验`quote_sha256`，唯一绑定到当前最终可审计Source。原始`governed=true`只是传输标记，不具备单独放行效力；候选池旧索引、自称最终索引、关键词接近、措辞不同或模型推断都不能生成冲突边。每个冲突侧分别保留Source索引、适用范围和条件。
+
+显式跨规范比较同时使用保守的`norm_comparison_status`。只有确定性证据能够证明同一比较维度、适用范围和条件下等价时才返回`equivalent`；存在实质冲突或无法证明等价时返回`conflict_or_uncertain`并设置`manual_review_required=true`。任何已证明的`conflicts`关系同样强制人工复核。证据目标可能已经完整而比较仍需人工裁决，因此人工复核信号独立于`ready`状态。
 
 搜到相关文件不等于已经回答问题。系统在生成答案前检查：
 
@@ -176,7 +222,9 @@ OCR 用于图片型 PDF、扫描件、官方视觉预览和复杂表格，只作
 - Redis：限流；
 - 应用目录：`/opt/geowiki`。
 
-v4 代码或运行时更新只允许使用 `scripts/deploy_v4_cloud.sh deploy`。该流程保留远端 `.env` 和应用数据库，先建立时间戳回滚点，再同步 Git 跟踪代码和显式列出的哈希固定 v4 资产，远端预加载通过后依次重启知识服务和公共 API；失败时恢复代码、环境和旧 corpus。当前 GeoWiki 云端 Python 为 3.10，`src/sitecustomize.py` 只补齐该版本缺少的标准库 `enum.StrEnum`，在新版本 Python 上不做任何修改，也不改变 Manifest 绑定的检索或决策源码。
+v4 代码或运行时更新只允许使用带显式profile的安全模板。`bash scripts/deploy_v4_cloud.sh preflight t096`只做本地资产/闭包验证，不读取`.cloud.env`、不连接服务器也不改变部署状态；生产切换必须另行获得授权，并使用`deploy t096 --confirm-t096-production-cutover --approval-file <path>`。不可变Manifest不承载事后审批；独立审批记录以`runtime_manifest_sha256`绑定已验收身份，并明确部署、云端激活和服务重启三项动作及有效期。审批文件不得进入Git，脚本在读取云凭据前验证，部署记录只保留其SHA-256。该流程保留远端 `.env` 和应用数据库，先建立时间戳回滚点，再同步Git跟踪代码和显式哈希资产，远端预加载通过后依次重启知识服务和公共API；失败时恢复代码、环境和旧corpus。当前GeoWiki云端Python为3.10，`src/sitecustomize.py`只补齐该版本缺少的标准库`enum.StrEnum`。
+
+本文件中的T096是已通过本地验收的候选，不代表发布授权，也未部署。T094仍是私有/云端生产身份，但不是当前T096工作树中可直接操作的回滚profile：当前源码与T094固定导入闭包不相容，`preflight t094`应当失败，不能绕过校验执行`deploy t094`。真实回滚只能通过T096部署前创建并验证的完整`rollback BACKUP_ID`恢复，或改用独立冻结、哈希验证的T094发布代码包。T096公开Git边界已按`docs/T096_PUBLIC_RELEASE_BOUNDARY.md`选择性整理，运行闭包文件全部被Git跟踪且`preflight t096`通过；私有/实验文件仍未暂存。部署命令还要求Git跟踪的生产范围相对HEAD和索引均无修改。只有另行批准提交、发布和云端动作并通过发布前回归后，才可把本地候选复制到云端；在此之前不得将T096数量解释为线上实时状态。
 
 `scripts/sync_cloud.sh` 是旧 v3 bootstrap，可能恢复 v3 数据、ANN 和旧环境，不得用于当前 v4 的日常部署。
 

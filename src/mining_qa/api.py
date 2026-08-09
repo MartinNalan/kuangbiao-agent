@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import re
 import secrets
 from dataclasses import replace
 from pathlib import Path
@@ -10,7 +13,7 @@ from typing import Annotated
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .account_store import (
@@ -23,11 +26,19 @@ from .account_store import (
     InvalidCredentialsError,
     InvalidEmailCodeError,
     InvalidInviteError,
+    IdempotencyConflictError,
+    IdempotencyInProgressError,
     PermissionDeniedError,
     ResourceNotFoundError,
 )
 from .agent import MiningQAAgent
 from .api_keys import ApiKeyRegistry
+from .authority_anchor import (
+    AuthorityScopeConflict,
+    authority_anchor_from_filters,
+    classify_authority_anchor,
+    merge_authority_scopes,
+)
 from .auth import (
     Principal,
     get_account_store,
@@ -62,6 +73,7 @@ from .question_resolution import (
     clarification_answer,
 )
 from .retrieval_planner import RetrievalPlanner
+from .retrieval_trace import RetrievalTraceLogger
 from .rate_limit import RateLimiter
 from .schemas import (
     ApiKeyCreateRequest,
@@ -126,6 +138,191 @@ feedback_logger = FeedbackLogger()
 usage_stats = UsageStats()
 rate_limiter = RateLimiter()
 domain_gate = DomainGate()
+IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[\x21-\x7e]{1,128}$")
+
+
+def idempotency_request_hash(payload) -> str:
+    canonical = json.dumps(
+        payload.model_dump(mode="json"),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def validate_idempotency_key(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not IDEMPOTENCY_KEY_PATTERN.fullmatch(value):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_IDEMPOTENCY_KEY",
+                "message": (
+                    "Idempotency-Key must contain 1 to 128 visible ASCII characters "
+                    "without whitespace."
+                ),
+            },
+        )
+    return value
+
+
+def idempotency_owner(principal: Principal) -> str:
+    if principal.user_id:
+        return f"user:{principal.user_id}"
+    return f"service:{principal.rate_limit_key}"
+
+
+def begin_api_idempotency(
+    *,
+    request: Request,
+    store,
+    principal: Principal,
+    endpoint: str,
+    idempotency_key: str | None,
+    payload,
+) -> tuple[dict[str, object] | None, JSONResponse | None]:
+    key = validate_idempotency_key(idempotency_key)
+    if key is None:
+        return None, None
+    owner_id = idempotency_owner(principal)
+    request_hash = idempotency_request_hash(payload)
+    try:
+        record = store.begin_idempotent_request(
+            owner_id=owner_id,
+            endpoint=endpoint,
+            idempotency_key=key,
+            request_hash=request_hash,
+            ttl_seconds=IDEMPOTENCY_TTL_SECONDS,
+        )
+    except AccountStoreError as error:
+        raise account_error(error) from error
+    if record["state"] == "replay":
+        return None, JSONResponse(
+            status_code=int(record["response_status"]),
+            content=record["response_body"],
+            headers={"Idempotency-Replayed": "true"},
+        )
+    claim: dict[str, object] = {
+        "store": store,
+        "owner_id": owner_id,
+        "endpoint": endpoint,
+        "idempotency_key": key,
+        "request_hash": request_hash,
+        "completed": False,
+    }
+    request.state.idempotency_claim = claim
+    return claim, None
+
+
+def complete_api_idempotency(
+    claim: dict[str, object] | None,
+    result,
+    response_status: int,
+) -> None:
+    if claim is None:
+        return
+    store = claim["store"]
+    store.complete_idempotent_request(
+        owner_id=str(claim["owner_id"]),
+        endpoint=str(claim["endpoint"]),
+        idempotency_key=str(claim["idempotency_key"]),
+        request_hash=str(claim["request_hash"]),
+        response_status=response_status,
+        response_body=result.model_dump(mode="json"),
+        ttl_seconds=IDEMPOTENCY_TTL_SECONDS,
+    )
+    claim["completed"] = True
+
+
+def validate_request_authority_scope(question: str, filters, plan=None) -> None:
+    effective_plan = plan or understand_query(question)
+    question_anchor = classify_authority_anchor(
+        question,
+        effective_plan.standard_numbers,
+        scope_origin=effective_plan.scope_origin,
+    )
+    filter_anchor = authority_anchor_from_filters(filters.model_dump(mode="json"))
+    try:
+        merge_authority_scopes(question_anchor, filter_anchor)
+    except AuthorityScopeConflict as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "AUTHORITY_SCOPE_CONFLICT",
+                "message": str(error),
+            },
+        ) from error
+
+
+@app.middleware("http")
+async def cleanup_incomplete_idempotency_claim(request: Request, call_next):
+    try:
+        return await call_next(request)
+    finally:
+        claim = getattr(request.state, "idempotency_claim", None)
+        if claim and not claim.get("completed"):
+            try:
+                claim["store"].abandon_idempotent_request(
+                    owner_id=str(claim["owner_id"]),
+                    endpoint=str(claim["endpoint"]),
+                    idempotency_key=str(claim["idempotency_key"]),
+                    request_hash=str(claim["request_hash"]),
+                )
+            except Exception:
+                logger.exception("Unable to release unfinished idempotency claim")
+
+
+def record_api_gate_trace(
+    *,
+    settings,
+    request_id: str,
+    question: str,
+    session_id: str,
+    status_value: str,
+    domain_decision,
+    resolution: QuestionResolution | None,
+    trace_id: str | None = None,
+) -> str:
+    """Persist API-level stops that occur before the Agent is constructed."""
+
+    trace_id = trace_id or "trace_" + uuid4().hex
+    RetrievalTraceLogger(
+        settings.retrieval_trace_path,
+        enabled=settings.retrieval_trace_enabled,
+    ).write(
+        {
+            "trace_id": trace_id,
+            "request_id": request_id,
+            "session_id": session_id,
+            "question": question,
+            "status": status_value,
+            "gate_decision": {
+                "static_domain_gate": {
+                    "version": getattr(domain_decision, "version", None),
+                    "in_scope": bool(domain_decision.in_scope),
+                    "reason": domain_decision.reason,
+                    "matched_terms": list(domain_decision.matched_terms),
+                },
+                "question_resolution": (
+                    {
+                        "model_used": resolution.model_used,
+                        "error": resolution.error,
+                        "classification": (
+                            resolution.plan.classification.to_payload()
+                            if resolution.plan.classification
+                            else None
+                        ),
+                    }
+                    if resolution
+                    else None
+                ),
+            },
+        }
+    )
+    return trace_id
 
 
 def authenticated_principal(
@@ -476,6 +673,23 @@ def account_error(error: Exception) -> HTTPException:
                 "task_id": error.task_id,
             },
         )
+    if isinstance(error, IdempotencyConflictError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "IDEMPOTENCY_KEY_REUSED",
+                "message": "该 Idempotency-Key 已用于不同的请求内容，请使用新键。",
+            },
+        )
+    if isinstance(error, IdempotencyInProgressError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "IDEMPOTENCY_REQUEST_IN_PROGRESS",
+                "message": "相同幂等请求仍在处理中，请稍后使用同一键重试。",
+            },
+            headers={"Retry-After": "2"},
+        )
     if isinstance(error, ResourceNotFoundError):
         return HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -804,6 +1018,7 @@ async def ask(
     store = get_account_store(settings)
     started = perf_counter()
     request_id = "req_" + uuid4().hex
+    payload._request_id = request_id
     channel = "web" if principal.auth_type == "session" else "api"
     conversation_id: str | None = None
     quota_reserved = False
@@ -872,6 +1087,11 @@ async def ask(
             inherited_plan=inherited_plan,
             resolved_slots=resolved_slots,
         )
+        validate_request_authority_scope(
+            payload.retrieval_question,
+            payload.filters,
+            resolution.plan,
+        )
         if resolution_is_out_of_scope(resolution):
             quota_snapshot = None
             if principal.user_id and principal.quota_managed:
@@ -886,6 +1106,15 @@ async def ask(
                 mode="basic",
                 quota=quota_snapshot,
             )
+            result.trace_id = record_api_gate_trace(
+                settings=settings,
+                request_id=request_id,
+                question=payload.retrieval_question,
+                session_id=result.session_id,
+                status_value=result.status,
+                domain_decision=domain_decision,
+                resolution=resolution,
+            )
             usage_logger.write(
                 {
                     "user_id": principal.user_id,
@@ -895,6 +1124,7 @@ async def ask(
                     "method": "POST",
                     "client_host": http_request.client.host if http_request.client else None,
                     "request_id": request_id,
+                    "trace_id": result.trace_id,
                     "question_chars": len(payload.question),
                     "status": result.status,
                     "quota_consumed": False,
@@ -929,6 +1159,15 @@ async def ask(
                 request_id=request_id,
                 mode="basic",
                 quota=quota_snapshot,
+            )
+            result.trace_id = record_api_gate_trace(
+                settings=settings,
+                request_id=request_id,
+                question=payload.retrieval_question,
+                session_id=result.session_id,
+                status_value=result.status,
+                domain_decision=domain_decision,
+                resolution=resolution,
             )
             if principal.user_id and conversation_id:
                 try:
@@ -965,6 +1204,7 @@ async def ask(
                     "method": "POST",
                     "client_host": http_request.client.host if http_request.client else None,
                     "request_id": request_id,
+                    "trace_id": result.trace_id,
                     "question_chars": len(payload.question),
                     "status": result.status,
                     "quota_consumed": False,
@@ -1037,6 +1277,12 @@ async def ask(
             )
             return result
 
+    if resolution is None:
+        validate_request_authority_scope(
+            payload.retrieval_question,
+            payload.filters,
+        )
+
     if principal.user_id and principal.quota_managed:
         try:
             if domain_decision.in_scope:
@@ -1067,7 +1313,11 @@ async def ask(
         result = await agent.ask(payload)
         result.request_id = request_id
         result.mode = "basic"
-        result.quota_cost = 1
+        result.quota_cost = (
+            0
+            if result.status in {"out_of_scope", "clarification_required"}
+            else 1
+        )
         if result.query_classification is None and resolution and resolution.plan.classification:
             result.query_classification = resolution.plan.classification.to_payload()
         if quota_reserved:
@@ -1131,6 +1381,7 @@ async def ask(
             "method": "POST",
             "client_host": http_request.client.host if http_request.client else None,
             "request_id": request_id,
+            "trace_id": result.trace_id,
             "question_chars": len(payload.question),
             "status": result.status,
             "confidence": result.confidence,
@@ -1144,6 +1395,12 @@ async def ask(
             "question_resolution_used": resolution.model_used if resolution else False,
             "question_resolution_error": resolution.error if resolution else None,
             "query_classification": result.query_classification,
+            "reason_codes": list(result.reason_codes),
+            "knowledge_snapshot": (
+                result.knowledge_snapshot.model_dump(mode="json")
+                if result.knowledge_snapshot
+                else None
+            ),
             "duration_ms": round((perf_counter() - started) * 1000, 2),
         }
     )
@@ -1174,9 +1431,20 @@ async def generate_evidence_bundle(
     payload: EvidenceRequest,
     http_request: Request,
     principal: Annotated[Principal, Depends(authenticated_principal)],
-) -> EvidenceBundleResponse:
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> EvidenceBundleResponse | JSONResponse:
     settings = get_settings()
     store = get_account_store(settings)
+    idempotency_claim, idempotency_replay = begin_api_idempotency(
+        request=http_request,
+        store=store,
+        principal=principal,
+        endpoint="/api/evidence",
+        idempotency_key=idempotency_key,
+        payload=payload,
+    )
+    if idempotency_replay is not None:
+        return idempotency_replay
     started = perf_counter()
     request_id = "req_" + uuid4().hex
     quota_reserved = False
@@ -1197,6 +1465,11 @@ async def generate_evidence_bundle(
             retrieval_question,
             mode="basic",
         )
+        validate_request_authority_scope(
+            retrieval_question,
+            payload.filters,
+            resolution.plan,
+        )
         if resolution_is_out_of_scope(resolution):
             quota = None
             if principal.user_id and principal.quota_managed:
@@ -1206,8 +1479,10 @@ async def generate_evidence_bundle(
                 )
                 snapshot.update({"consumed": False, "consumed_units": 0})
                 quota = QuotaInfo(**snapshot)
+            gate_trace_id = "trace_" + uuid4().hex
             result = EvidenceBundleResponse(
                 request_id=request_id,
+                trace_id=gate_trace_id,
                 session_id=payload.session_id or str(uuid4()),
                 question=payload.question,
                 retrieval_question=retrieval_question,
@@ -1226,6 +1501,17 @@ async def generate_evidence_bundle(
                 quota=quota,
                 quota_cost=0,
             )
+            result.trace_id = record_api_gate_trace(
+                settings=settings,
+                request_id=request_id,
+                question=retrieval_question,
+                session_id=result.session_id,
+                status_value=result.status,
+                domain_decision=domain_decision,
+                resolution=resolution,
+                trace_id=gate_trace_id,
+            )
+            complete_api_idempotency(idempotency_claim, result, status.HTTP_200_OK)
             usage_logger.write(
                 {
                     "user_id": principal.user_id,
@@ -1237,6 +1523,7 @@ async def generate_evidence_bundle(
                     if http_request.client
                     else None,
                     "request_id": request_id,
+                    "trace_id": result.trace_id,
                     "question_chars": len(payload.question),
                     "status": result.status,
                     "quota_consumed": False,
@@ -1260,13 +1547,27 @@ async def generate_evidence_bundle(
                     else None
                 ),
             )
+            gate_trace_id = "trace_" + uuid4().hex
             result = MiningQAAgent._evidence_bundle_from_response(
                 clarification_result,
+                request_id=request_id,
+                trace_id=gate_trace_id,
                 original_question=payload.question,
                 retrieval_question=retrieval_question,
             )
             result.request_id = request_id
             result.quota_cost = 0
+            result.trace_id = record_api_gate_trace(
+                settings=settings,
+                request_id=request_id,
+                question=retrieval_question,
+                session_id=result.session_id,
+                status_value=result.status,
+                domain_decision=domain_decision,
+                resolution=resolution,
+                trace_id=gate_trace_id,
+            )
+            complete_api_idempotency(idempotency_claim, result, status.HTTP_200_OK)
             usage_logger.write(
                 {
                     "user_id": principal.user_id,
@@ -1278,6 +1579,7 @@ async def generate_evidence_bundle(
                     if http_request.client
                     else None,
                     "request_id": request_id,
+                    "trace_id": result.trace_id,
                     "question_chars": len(payload.question),
                     "status": result.status,
                     "quota_consumed": False,
@@ -1290,11 +1592,18 @@ async def generate_evidence_bundle(
             )
             return result
 
+    if resolution is None:
+        validate_request_authority_scope(
+            retrieval_question,
+            payload.filters,
+        )
+
     agent_request = AskRequest(
         question=payload.question,
         session_id=payload.session_id,
         filters=payload.filters,
     )
+    agent_request._request_id = request_id
     if resolution is not None:
         agent_request._retrieval_question = primary_retrieval_question(
             retrieval_question,
@@ -1348,6 +1657,11 @@ async def generate_evidence_bundle(
             )
             snapshot.update({"consumed": False, "consumed_units": 0})
             result.quota = QuotaInfo(**snapshot)
+        complete_api_idempotency(idempotency_claim, result, status.HTTP_200_OK)
+    except asyncio.CancelledError:
+        if quota_reserved:
+            store.fail_qa_quota(request_id, settings.quota_timezone)
+        raise
     except Exception:
         if quota_reserved:
             store.fail_qa_quota(request_id, settings.quota_timezone)
@@ -1366,6 +1680,7 @@ async def generate_evidence_bundle(
             "method": "POST",
             "client_host": http_request.client.host if http_request.client else None,
             "request_id": request_id,
+            "trace_id": result.trace_id,
             "question_chars": len(payload.question),
             "status": result.status,
             "confidence": result.confidence,
@@ -1377,6 +1692,12 @@ async def generate_evidence_bundle(
             "question_resolution_used": resolution.model_used if resolution else False,
             "question_resolution_error": resolution.error if resolution else None,
             "query_classification": result.query_classification,
+            "reason_codes": list(result.reason_codes),
+            "knowledge_snapshot": (
+                result.knowledge_snapshot.model_dump(mode="json")
+                if result.knowledge_snapshot
+                else None
+            ),
             "duration_ms": round((perf_counter() - started) * 1000, 2),
         }
     )
@@ -1400,7 +1721,8 @@ async def create_research_task(
     http_request: Request,
     response: Response,
     principal: Annotated[Principal, Depends(authenticated_principal)],
-) -> ResearchTaskResponse | AskResponse:
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> ResearchTaskResponse | AskResponse | JSONResponse:
     if not principal.user_id or not principal.quota_managed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1411,6 +1733,16 @@ async def create_research_task(
         )
     settings = get_settings()
     store = get_account_store(settings)
+    idempotency_claim, idempotency_replay = begin_api_idempotency(
+        request=http_request,
+        store=store,
+        principal=principal,
+        endpoint="/api/research/tasks",
+        idempotency_key=idempotency_key,
+        payload=payload,
+    )
+    if idempotency_replay is not None:
+        return idempotency_replay
     await enforce_rate_limit(principal.rate_limit_key)
     channel = "web" if principal.auth_type == "session" else "api"
     request_id = "req_" + uuid4().hex
@@ -1473,6 +1805,11 @@ async def create_research_task(
             inherited_plan=inherited_plan,
             resolved_slots=resolved_slots,
         )
+        validate_request_authority_scope(
+            retrieval_question,
+            payload.filters,
+            resolution.plan,
+        )
         if resolution_is_out_of_scope(resolution):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1525,6 +1862,7 @@ async def create_research_task(
                     "quota": result.quota.model_dump(mode="json") if result.quota else None,
                 },
             )
+            complete_api_idempotency(idempotency_claim, result, status.HTTP_200_OK)
             usage_logger.write(
                 {
                     "user_id": principal.user_id,
@@ -1567,6 +1905,8 @@ async def create_research_task(
     except AccountStoreError as error:
         raise account_error(error) from error
 
+    result = research_task_response(task, quota)
+    complete_api_idempotency(idempotency_claim, result, status.HTTP_202_ACCEPTED)
     research_runner.schedule(str(task["task_id"]))
     usage_logger.write(
         {
@@ -1591,7 +1931,7 @@ async def create_research_task(
             ),
         }
     )
-    return research_task_response(task, quota)
+    return result
 
 
 @app.get(

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from mining_qa.kb_build_utils import infer_clause_no, is_clause_heading, is_section_heading, stable_id
+from mining_qa.structure_parsing import parse_line_start_heading
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -474,6 +475,12 @@ def structural_units_from_pages(
     def unit_kind(line: str, clause_no: str | None) -> str:
         if is_section_heading(line):
             return "section"
+        structural = parse_line_start_heading(line)
+        if structural and structural.reliable and structural.role in {
+            "table_heading",
+            "figure_heading",
+        }:
+            return structural.role
         if clause_no:
             return "clause"
         return "front_matter"
@@ -510,8 +517,21 @@ def structural_units_from_pages(
         page_text = page.get("clean_text") or ""
         source_ref = page.get("source_ref")
         for line in (line.strip() for line in page_text.splitlines() if line.strip()):
-            clause_no = infer_clause_no(line)
-            starts_unit = bool(is_section_heading(line) or is_clause_heading(line))
+            structural = parse_line_start_heading(line)
+            clause_no = (
+                structural.normalized_number
+                if structural and structural.reliable
+                else infer_clause_no(line)
+            )
+            starts_unit = bool(
+                is_section_heading(line)
+                or is_clause_heading(line)
+                or (
+                    structural
+                    and structural.reliable
+                    and structural.role in {"table_heading", "figure_heading"}
+                )
+            )
             if current and starts_unit:
                 flush()
             if not current:

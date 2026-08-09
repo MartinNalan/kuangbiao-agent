@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import Literal, get_args
@@ -10,6 +12,14 @@ from .llm_client import LLMClient
 from .llm_observability import llm_call_context
 from .prompt_layout import structured_prompt_messages, unwrap_output_schema_envelope
 from .prompt_registry import prompt_text
+from .private_reference_registry import (
+    PrivateReferenceRegistry,
+    PrivateReferenceRegistryError,
+    REQUIRED_PRIVATE_ALIAS_CARDINALITIES,
+    RESERVE_FILING_MATERIALS_ALIAS,
+    RESERVE_STAGE_TECHNICAL_BASIS_ALIAS,
+    load_private_reference_registry,
+)
 from .query_classification import ALLOWED_DOCUMENT_TYPES, controlled_document_types
 from .query_understanding import (
     QueryPlan,
@@ -22,6 +32,7 @@ from .technical_stage_requirements import (
     stage_requirement_evidence_refs,
     stage_requirement_label,
 )
+from .governed_query_routing import SAND_GOLD_MAPPING_ID
 
 
 PlannerIntent = Literal[
@@ -49,9 +60,48 @@ PlannerIntent = Literal[
     "technical_requirement_sufficiency",
     "technical_test_conformity_verification",
     "technical_stage_requirement",
+    "document_structure_lookup",
 ]
 
 SearchMode = Literal["default", "scoped", "comparison", "exhaustive", "catalog"]
+
+
+@dataclass(frozen=True)
+class EvidenceReference:
+    """One governed document/clause locator used to verify target coverage.
+
+    Numbered authorities use ``standard_no``; official unnumbered documents
+    use their stable ``document_id``.  Keeping the document locator and the
+    clause/section locator in one object prevents independent arrays from
+    being combined as a Cartesian product by a downstream store.
+    """
+
+    standard_no: str | None = None
+    clause_no: str | None = None
+    document_id: str | None = None
+    section_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if not (
+            str(self.standard_no or "").strip()
+            or str(self.document_id or "").strip()
+        ):
+            raise ValueError("evidence reference requires standard_no or document_id")
+        if not (str(self.clause_no or "").strip() or str(self.section_path or "").strip()):
+            raise ValueError("evidence reference requires clause_no or section_path")
+
+    def to_payload(self) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in {
+                "standard_no": self.standard_no,
+                "clause_no": self.clause_no,
+                "document_id": self.document_id,
+                "section_path": self.section_path,
+            }.items()
+            if value
+        }
+
 
 @dataclass(frozen=True)
 class QueryVariant:
@@ -62,6 +112,59 @@ class QueryVariant:
     document_types: tuple[str, ...] = ()
     alternative_terms: tuple[str, ...] = ()
     required: bool = True
+    target_id: str = ""
+    required_refs: tuple[EvidenceReference, ...] = ()
+    ref_operator: Literal["all_of", "one_of"] = "all_of"
+    unique_ref_matches: bool = False
+    relation_role: Literal["supports", "limits", "exception"] = "supports"
+    relation_condition: str | None = None
+    coverage_binding: Literal[
+        "reranker",
+        "status_metadata",
+        "document_structure",
+    ] = "reranker"
+
+    def with_contract(self, ordinal: int) -> "QueryVariant":
+        """Return a target with a stable request-local identifier.
+
+        Model labels remain display text.  The identifier is derived from the
+        ordered paired references when available, otherwise from the target's
+        ordinal and query contract.  Rerankers therefore never need to copy a
+        Chinese label verbatim in order to bind evidence.
+        """
+
+        if self.target_id:
+            return self
+        reference_key = "|".join(
+            ":".join(
+                (
+                    ref.standard_no or "",
+                    ref.clause_no or "",
+                    ref.document_id or "",
+                    ref.section_path or "",
+                )
+            )
+            for ref in self.required_refs
+        )
+        seed = reference_key or f"{ordinal}:{self.query}"
+        suffix = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+        return replace(self, target_id=f"target-{ordinal:02d}-{suffix}")
+
+    def to_target_payload(self) -> dict[str, object]:
+        return {
+            "target_id": self.target_id,
+            "target": self.target,
+            "query": self.query,
+            "document_types": self.document_types,
+            "alternative_terms": self.alternative_terms,
+            "required": self.required,
+            "required_refs": tuple(ref.to_payload() for ref in self.required_refs),
+            "ref_operator": self.ref_operator,
+            "unique_ref_matches": self.unique_ref_matches,
+            "relation_role": self.relation_role,
+            "relation_condition": self.relation_condition,
+            "coverage_binding": self.coverage_binding,
+        }
 
 
 @dataclass(frozen=True)
@@ -73,11 +176,38 @@ class PlannerResult:
     query_variants: tuple[QueryVariant, ...] = ()
     evidence_targets: tuple[QueryVariant, ...] = ()
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "query_variants",
+            tuple(
+                variant.with_contract(index)
+                for index, variant in enumerate(self.query_variants, 1)
+            ),
+        )
+        object.__setattr__(
+            self,
+            "evidence_targets",
+            tuple(
+                variant.with_contract(index)
+                for index, variant in enumerate(self.evidence_targets, 1)
+            ),
+        )
+
 
 class RetrievalPlanner:
-    def __init__(self, settings: Settings, llm: LLMClient | None = None):
+    PRIVATE_REFERENCE_ERROR = "private_reference_registry_integrity_error"
+
+    def __init__(
+        self,
+        settings: Settings,
+        llm: LLMClient | None = None,
+        *,
+        private_reference_registry: PrivateReferenceRegistry | None = None,
+    ):
         self.settings = settings
         self.llm = llm or LLMClient(settings)
+        self.private_reference_registry = private_reference_registry
 
     async def aclose(self) -> None:
         await self.llm.aclose()
@@ -86,17 +216,28 @@ class RetrievalPlanner:
         started = perf_counter()
         if not self.settings.query_planner_enabled or not self.llm.enabled:
             plan = apply_semantic_plan(base_plan, None)
-            variants = self._govern_query_variants(
-                question,
-                plan,
-                self._deterministic_query_variants(plan),
-            )
+            try:
+                variants = self._govern_query_variants(
+                    question,
+                    plan,
+                    self._deterministic_query_variants(
+                        plan,
+                        self.private_reference_registry,
+                    ),
+                    self.private_reference_registry,
+                )
+            except PrivateReferenceRegistryError:
+                return self._private_reference_failure(plan, started)
             return PlannerResult(
                 plan=plan,
                 used=False,
                 elapsed_ms=(perf_counter() - started) * 1000,
                 query_variants=variants,
-                evidence_targets=variants or self._primary_evidence_target(plan),
+                evidence_targets=variants
+                or self._primary_evidence_target(
+                    plan,
+                    self.private_reference_registry,
+                ),
             )
 
         base_system = (
@@ -236,7 +377,12 @@ class RetrievalPlanner:
                 classification=base_plan.classification,
             )
             variants = self._query_variants(payload.get("subqueries"), plan)
-            variants = self._govern_query_variants(question, plan, variants)
+            variants = self._govern_query_variants(
+                question,
+                plan,
+                variants,
+                self.private_reference_registry,
+            )
             return PlannerResult(
                 plan=plan,
                 used=True,
@@ -245,37 +391,65 @@ class RetrievalPlanner:
                 # A multi-part question is answerable only when every model-
                 # identified target has direct evidence. Simple questions use
                 # one primary target and keep the low-latency retrieval path.
-                evidence_targets=variants or self._primary_evidence_target(plan),
+                evidence_targets=variants
+                or self._primary_evidence_target(
+                    plan,
+                    self.private_reference_registry,
+                ),
             )
+        except PrivateReferenceRegistryError:
+            return self._private_reference_failure(plan, started)
         except (json.JSONDecodeError, TypeError, ValueError, OSError) as error:
             plan = apply_semantic_plan(base_plan, None)
-            variants = self._govern_query_variants(
-                question,
-                plan,
-                self._deterministic_query_variants(plan),
-            )
+            try:
+                variants = self._govern_query_variants(
+                    question,
+                    plan,
+                    self._deterministic_query_variants(
+                        plan,
+                        self.private_reference_registry,
+                    ),
+                    self.private_reference_registry,
+                )
+            except PrivateReferenceRegistryError:
+                return self._private_reference_failure(plan, started)
             return PlannerResult(
                 plan=plan,
                 used=False,
                 elapsed_ms=(perf_counter() - started) * 1000,
                 error=type(error).__name__,
                 query_variants=variants,
-                evidence_targets=variants or self._primary_evidence_target(plan),
+                evidence_targets=variants
+                or self._primary_evidence_target(
+                    plan,
+                    self.private_reference_registry,
+                ),
             )
         except Exception as error:
             plan = apply_semantic_plan(base_plan, None)
-            variants = self._govern_query_variants(
-                question,
-                plan,
-                self._deterministic_query_variants(plan),
-            )
+            try:
+                variants = self._govern_query_variants(
+                    question,
+                    plan,
+                    self._deterministic_query_variants(
+                        plan,
+                        self.private_reference_registry,
+                    ),
+                    self.private_reference_registry,
+                )
+            except PrivateReferenceRegistryError:
+                return self._private_reference_failure(plan, started)
             return PlannerResult(
                 plan=plan,
                 used=False,
                 elapsed_ms=(perf_counter() - started) * 1000,
                 error=type(error).__name__,
                 query_variants=variants,
-                evidence_targets=variants or self._primary_evidence_target(plan),
+                evidence_targets=variants
+                or self._primary_evidence_target(
+                    plan,
+                    self.private_reference_registry,
+                ),
             )
 
     @classmethod
@@ -286,6 +460,7 @@ class RetrievalPlanner:
         payload: dict[str, object],
         *,
         elapsed_ms: float = 0.0,
+        private_reference_registry: PrivateReferenceRegistry | None = None,
     ) -> PlannerResult:
         """Compile a validated model payload without making another model call.
 
@@ -330,13 +505,46 @@ class RetrievalPlanner:
             classification=base_plan.classification,
         )
         variants = cls._query_variants(value.get("subqueries"), plan)
-        variants = cls._govern_query_variants(question, plan, variants)
+        try:
+            variants = cls._govern_query_variants(
+                question,
+                plan,
+                variants,
+                private_reference_registry,
+            )
+        except PrivateReferenceRegistryError:
+            return PlannerResult(
+                plan=plan,
+                used=False,
+                elapsed_ms=elapsed_ms,
+                error=cls.PRIVATE_REFERENCE_ERROR,
+                query_variants=(),
+                evidence_targets=(),
+            )
         return PlannerResult(
             plan=plan,
             used=True,
             elapsed_ms=elapsed_ms,
             query_variants=variants,
-            evidence_targets=variants or cls._primary_evidence_target(plan),
+            evidence_targets=variants
+            or cls._primary_evidence_target(plan, private_reference_registry),
+        )
+
+    @classmethod
+    def _private_reference_failure(
+        cls,
+        plan: QueryPlan,
+        started: float,
+    ) -> PlannerResult:
+        """Return a controlled blocking result without a semantic fallback."""
+
+        return PlannerResult(
+            plan=plan,
+            used=False,
+            elapsed_ms=(perf_counter() - started) * 1000,
+            error=cls.PRIVATE_REFERENCE_ERROR,
+            query_variants=(),
+            evidence_targets=(),
         )
 
     @staticmethod
@@ -365,6 +573,8 @@ class RetrievalPlanner:
         question: str,
         resolved_plan: QueryPlan,
         preliminary: PlannerResult,
+        *,
+        private_reference_registry: PrivateReferenceRegistry | None = None,
     ) -> PlannerResult:
         """Apply a parallel planner result to the semantically resolved plan."""
 
@@ -405,11 +615,18 @@ class RetrievalPlanner:
             resolved_plan,
             payload,
             elapsed_ms=preliminary.elapsed_ms,
+            private_reference_registry=private_reference_registry,
         )
 
     @staticmethod
-    def _primary_evidence_target(plan: QueryPlan) -> tuple[QueryVariant, ...]:
-        deterministic = RetrievalPlanner._deterministic_query_variants(plan)
+    def _primary_evidence_target(
+        plan: QueryPlan,
+        private_reference_registry: PrivateReferenceRegistry | None = None,
+    ) -> tuple[QueryVariant, ...]:
+        deterministic = RetrievalPlanner._deterministic_query_variants(
+            plan,
+            private_reference_registry,
+        )
         if deterministic:
             return deterministic
         query = normalize_user_query(plan.retrieval_query or plan.normalized_query)
@@ -425,11 +642,61 @@ class RetrievalPlanner:
         )
 
     @staticmethod
-    def _deterministic_query_variants(plan: QueryPlan) -> tuple[QueryVariant, ...]:
+    def _status_metadata_variant(plan: QueryPlan) -> QueryVariant:
+        return QueryVariant(
+            target="目标文件的现行、废止或替代状态",
+            query=plan.normalized_query,
+            document_types=plan.document_types,
+            coverage_binding="status_metadata",
+        )
+
+    @staticmethod
+    def _deterministic_query_variants(
+        plan: QueryPlan,
+        private_reference_registry: PrivateReferenceRegistry | None = None,
+    ) -> tuple[QueryVariant, ...]:
+        if (
+            plan.intent == "standard_selection"
+            and plan.classification is not None
+            and plan.classification.primary_intent == "status_verification"
+        ):
+            # A status assertion is a document-governance fact.  It is bound
+            # to one official metadata row after exact document-identity
+            # validation; neither a body clause nor a model target mapping may
+            # substitute for that row.
+            return (
+                RetrievalPlanner._status_metadata_variant(plan),
+            )
+        if (
+            plan.intent == "standard_selection"
+            and plan.governed_intent == "standard_applicability"
+            and plan.governed_mapping_applied
+            and plan.governed_mapping_id == SAND_GOLD_MAPPING_ID
+        ):
+            # This reviewed route is not merely a lexical alias.  Its evidence
+            # contract is the selected standard's governed scope clause, which
+            # is the only final Source allowed to prove applicability.  Rank,
+            # generic auditability and other clauses in the same document do
+            # not satisfy this target.
+            return (
+                QueryVariant(
+                    target="砂金适用的现行行业标准及其适用范围",
+                    query=plan.retrieval_query,
+                    document_types=("industry_standard",),
+                    required_refs=(
+                        EvidenceReference("DZ/T 0208-2020", "1"),
+                    ),
+                    unique_ref_matches=True,
+                ),
+            )
         if (
             plan.intent == "service_materials"
             and is_reserve_filing_materials_query(plan.normalized_query)
         ):
+            references = RetrievalPlanner._private_evidence_references(
+                RESERVE_FILING_MATERIALS_ALIAS,
+                private_reference_registry,
+            )
             return (
                 QueryVariant(
                     target="矿产资源储量评审备案自身的完整申请材料目录",
@@ -439,10 +706,22 @@ class RetrievalPlanner:
                     ),
                     document_types=("service_guide", "administrative_service_guide"),
                     alternative_terms=("申请函", "信息表", "储量报告", "申请材料目录"),
+                    required_refs=references,
                 ),
             )
         if plan.intent == "technical_stage_requirement":
             refs = stage_requirement_evidence_refs(plan.normalized_query)
+            if plan.scope_origin == "user" and plan.standard_numbers:
+                allowed = {
+                    re.sub(r"[^0-9A-Za-z]+", "", number).upper()
+                    for number in plan.standard_numbers
+                }
+                refs = tuple(
+                    (standard_no, clause)
+                    for standard_no, clause in refs
+                    if re.sub(r"[^0-9A-Za-z]+", "", standard_no).upper()
+                    in allowed
+                )
             general_refs = tuple(
                 clause
                 for standard_no, clause in refs
@@ -458,7 +737,19 @@ class RetrievalPlanner:
                 closing_refs = tuple(
                     clause
                     for clause in general_refs
-                    if clause in {"6.5.3", "6.5.4", "6.5.6"}
+                    if clause in {"6.5.3", "6.5.4"}
+                )
+                closing_query_refs = tuple(
+                    dict.fromkeys(
+                        (
+                            *closing_refs,
+                            *(
+                                ("6.5.6",)
+                                if "6.5.6" in general_refs
+                                else ()
+                            ),
+                        )
+                    )
                 )
                 variants.extend(
                     [
@@ -471,34 +762,89 @@ class RetrievalPlanner:
                             ).strip(),
                             document_types=("standard", "national_standard", "industry_standard"),
                             alternative_terms=("易选矿石", "实验室流程试验", "资源量规模"),
+                            required_refs=tuple(
+                                EvidenceReference("DZ/T 0340-2020", clause)
+                                for clause in opening_refs
+                            ),
                         ),
                         QueryVariant(
-                            target="较易选、难选分支及采样困难例外",
+                            target="较易选和难选分支",
                             query=(
-                                f"DZ/T 0340-2020 {' '.join(closing_refs)} "
+                                f"DZ/T 0340-2020 {' '.join(closing_query_refs)} "
                                 f"{stage_requirement_label(plan.normalized_query)} "
                                 "大型资源量规模 较易选 难选 实验室扩大连续试验 "
                                 "样品采集困难 成果可靠性"
                             ).strip(),
                             document_types=("standard", "national_standard", "industry_standard"),
                             alternative_terms=("半工业试验", "工业试验", "成果应用的可靠性"),
+                            required_refs=tuple(
+                                EvidenceReference("DZ/T 0340-2020", clause)
+                                for clause in closing_refs
+                            ),
                         ),
                     ]
                 )
-            else:
-                variants.append(
-                    QueryVariant(
-                        target="通用选冶试验条件矩阵",
-                        query=(
-                            f"DZ/T 0340-2020 {' '.join(general_refs)} "
-                            f"{stage_requirement_label(plan.normalized_query)} "
-                            "资源量规模 易选 较易选 难选 试验研究程度"
-                        ).strip(),
-                        document_types=("standard", "national_standard", "industry_standard"),
-                        alternative_terms=("矿石加工选冶难易程度", "试验研究程度"),
+                if (
+                    "6.5.6" in general_refs
+                    and RetrievalPlanner._sampling_exception_is_required(
+                        plan.normalized_query
                     )
-                )
+                ):
+                    variants.append(
+                        QueryVariant(
+                            target="样品采集困难时的例外要求",
+                            query=(
+                                "DZ/T 0340-2020 6.5.6 样品采集确有困难 "
+                                "已有成果 应用可靠性 例外条件"
+                            ),
+                            document_types=(
+                                "standard",
+                                "national_standard",
+                                "industry_standard",
+                            ),
+                            alternative_terms=(
+                                "样品采集确有困难",
+                                "已有成果",
+                                "应用的可靠性",
+                            ),
+                            required_refs=(
+                                EvidenceReference("DZ/T 0340-2020", "6.5.6"),
+                            ),
+                            relation_role="exception",
+                            relation_condition="样品采集确有困难并有可靠既有成果",
+                        )
+                    )
+            else:
+                if general_refs:
+                    variants.append(
+                        QueryVariant(
+                            target="通用选冶试验条件矩阵",
+                            query=(
+                                f"DZ/T 0340-2020 {' '.join(general_refs)} "
+                                f"{stage_requirement_label(plan.normalized_query)} "
+                                "资源量规模 易选 较易选 难选 试验研究程度"
+                            ).strip(),
+                            document_types=(
+                                "standard",
+                                "national_standard",
+                                "industry_standard",
+                            ),
+                            alternative_terms=(
+                                "矿石加工选冶难易程度",
+                                "试验研究程度",
+                            ),
+                            required_refs=tuple(
+                                EvidenceReference("DZ/T 0340-2020", clause)
+                                for clause in general_refs
+                            ),
+                        )
+                    )
             if any(standard_no == "DZ/T 0205-2020" for standard_no, _ in refs):
+                rock_gold_refs = tuple(
+                    clause
+                    for standard_no, clause in refs
+                    if standard_no == "DZ/T 0205-2020"
+                )
                 variants.append(
                     QueryVariant(
                         target="岩金勘探阶段矿种专项要求",
@@ -509,11 +855,19 @@ class RetrievalPlanner:
                         ),
                         document_types=("standard", "national_standard", "industry_standard"),
                         alternative_terms=("岩金", "矿石类型", "选冶技术性能试验"),
+                        required_refs=tuple(
+                            EvidenceReference("DZ/T 0205-2020", clause)
+                            for clause in rock_gold_refs
+                        ),
                     )
                 )
             return tuple(variants)
         if plan.intent != "reserve_estimation_basis":
             return ()
+        stage_basis_references = RetrievalPlanner._private_evidence_references(
+            RESERVE_STAGE_TECHNICAL_BASIS_ALIAS,
+            private_reference_registry,
+        )
         return (
             QueryVariant(
                 target="资源量转换为储量的规范性最低要求",
@@ -523,6 +877,9 @@ class RetrievalPlanner:
                 ),
                 document_types=("standard", "national_standard", "industry_standard"),
                 alternative_terms=("储量", "预可行性研究", "技术经济评价", "转换因素"),
+                required_refs=(
+                    EvidenceReference("GB/T 17766-2020", "4.3"),
+                ),
             ),
             QueryVariant(
                 target="各阶段提交储量的技术经济依据",
@@ -532,7 +889,43 @@ class RetrievalPlanner:
                 ),
                 document_types=("guidance", "industry_standard"),
                 alternative_terms=("可行性研究", "开发利用方案", "矿山初步设计", "排产计划"),
+                required_refs=stage_basis_references,
             ),
+        )
+
+    @staticmethod
+    def _private_evidence_references(
+        alias: str,
+        private_reference_registry: PrivateReferenceRegistry | None,
+    ) -> tuple[EvidenceReference, ...]:
+        registry = private_reference_registry or load_private_reference_registry()
+        locators = registry.resolve(
+            alias,
+            expected_count=REQUIRED_PRIVATE_ALIAS_CARDINALITIES[alias],
+        )
+        return tuple(
+            EvidenceReference(
+                document_id=locator.document_id,
+                clause_no=locator.clause_no,
+                section_path=locator.section_path,
+            )
+            for locator in locators
+        )
+
+    @staticmethod
+    def _sampling_exception_is_required(question: str) -> bool:
+        compact = re.sub(r"\s+", "", question or "")
+        return any(
+            marker in compact
+            for marker in (
+                "样品采集困难",
+                "样品采集确有困难",
+                "采样困难",
+                "例外条件",
+                "例外情形",
+                "全部例外",
+                "完整列出例外",
+            )
         )
 
     @staticmethod
@@ -540,6 +933,7 @@ class RetrievalPlanner:
         question: str,
         plan: QueryPlan,
         variants: tuple[QueryVariant, ...],
+        private_reference_registry: PrivateReferenceRegistry | None = None,
     ) -> tuple[QueryVariant, ...]:
         """Reject a model-created report target that the user never asked for.
 
@@ -554,11 +948,41 @@ class RetrievalPlanner:
             plan.intent == "service_materials"
             and is_reserve_filing_materials_query(plan.normalized_query)
         ):
-            return RetrievalPlanner._deterministic_query_variants(plan)
+            return RetrievalPlanner._deterministic_query_variants(
+                plan,
+                private_reference_registry,
+            )
+        if (
+            plan.intent == "standard_selection"
+            and plan.governed_intent == "standard_applicability"
+            and plan.governed_mapping_applied
+        ):
+            # A model subquery may improve recall but cannot replace the
+            # reviewed target locator attached to a governed applicability
+            # mapping. Unknown mapping ids deliberately produce no target.
+            return RetrievalPlanner._deterministic_query_variants(
+                plan,
+                private_reference_registry,
+            )
+        if (
+            plan.intent == "standard_selection"
+            and plan.classification is not None
+            and plan.classification.primary_intent == "status_verification"
+        ):
+            return RetrievalPlanner._deterministic_query_variants(
+                plan,
+                private_reference_registry,
+            )
         if plan.intent == "reserve_estimation_basis":
-            return RetrievalPlanner._deterministic_query_variants(plan)
+            return RetrievalPlanner._deterministic_query_variants(
+                plan,
+                private_reference_registry,
+            )
         if plan.intent == "technical_stage_requirement":
-            return RetrievalPlanner._deterministic_query_variants(plan)
+            return RetrievalPlanner._deterministic_query_variants(
+                plan,
+                private_reference_registry,
+            )
         if plan.intent != "exploration_to_mining_eligibility":
             return variants
         normalized = normalize_user_query(question)

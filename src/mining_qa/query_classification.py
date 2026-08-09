@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, replace
+import unicodedata
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 
@@ -70,10 +71,158 @@ PRIMARY_INTENTS = {
     "eligibility_condition",
     "cross_document_comparison",
     "document_inventory",
+    "document_structure_lookup",
     "reserve_estimation_basis",
     "technical_method",
     "out_of_scope",
 }
+
+
+_EXPLICIT_DOCUMENT_IDENTITY_RE = re.compile(
+    r"(?<![A-Z0-9])(?:GB(?:\s*/\s*T)?|DZ(?:\s*/\s*T)?|TD\s*/\s*T|HJ|AQ|"
+    r"MT\s*/\s*T|YS\s*/\s*T|XB\s*/\s*T|NB\s*/\s*T|EJ\s*/\s*T|SL\s*/\s*T)"
+    r"\s*\d+(?:\s*\.\s*\d+)*\s*-\s*\d{4}(?!\d)"
+    r"|(?:自然资规|国土资(?:厅)?发|国土资规|财建|财综字)\s*[〔\[]\s*\d{4}\s*[〕\]]\s*\d+\s*号"
+    r"|(?:中华人民共和国国务院令|国务院令|国令)\s*第?\s*\d+\s*号"
+    r"|(?:中华人民共和国主席令|主席令)\s*第?\s*(?:\d+|[零〇一二三四五六七八九十百千两]+)\s*号"
+    r"|第?\s*(?:\d+|[零〇一二三四五六七八九十百千两]+)\s*号(?:中华人民共和国)?主席令"
+    r"|地发\s*[〔\[]\s*\d{4}\s*[〕\]]\s*\d+\s*号"
+    r"|《[^》\r\n]{2,80}》",
+    flags=re.IGNORECASE,
+)
+
+
+_DOCUMENT_TITLE_RE = re.compile(r"《(?P<title>[^》\r\n]{2,120})》")
+# Document status is a separate fact from document body content.  Keep the
+# status grammar finite, but determine body content from the semantic residue
+# after removing identity and status language.  Enumerating body nouns (for
+# example, every future technical term) inevitably turns new questions into
+# metadata-only false positives.
+_EXPLICIT_DOCUMENT_STATUS_RE = re.compile(
+    r"(?:"
+    r"是否(?:为|是)(?:现行有效|最新版本|最新版|现行版本|当前版本|现行文本|有效文本|最新|现行|有效)"
+    r"|是否(?:仍然?|还)?(?:现行|有效|生效|存在|(?:仍在|正在|在)?执行|(?:已|已经)?(?:废止|失效)|被[^，。；;？！?]{0,20}?替代)"
+    r"|是不是(?:仍然?|还)?(?:现行有效|现行|有效|已经?(?:废止|失效))"
+    r"|(?:还|仍然?)(?:在)?(?:现行|有效|生效)"
+    r"|(?:有没有|有无)(?:被替代|废止|失效|效力|这个标准|该标准|本标准|现行版本)"
+    r"|(?:现行|有效|废止|失效)(?:了)?(?:吗|么|没有)"
+    r"|(?:废止|失效)了吗"
+    r"|(?:被|由)(?:哪个|哪一个|哪项)(?:标准|规范|文件)?替代(?:了)?(?:吗)?"
+    r"|(?:被|由)(?:标准|规范|文件)?替代(?:了)?(?:吗|么|没有)"
+    r"|(?:现行|时效|有效)(?:状态|性)(?:是什么|如何|怎么样|怎样|怎么)?"
+    r"|(?:现在|当前|目前)(?:应|在)?执行(?:的)?(?:是)?(?:哪个|哪一个|哪一版)版本?"
+    r")",
+    flags=re.IGNORECASE,
+)
+_DOCUMENT_STATUS_SPAN_RE = re.compile(
+    rf"(?:{_EXPLICIT_DOCUMENT_STATUS_RE.pattern}"
+    r"|最新版|最新版本|现行版本|当前版本|现行文本|有效文本|已废止|已经废止|被替代)",
+    flags=re.IGNORECASE,
+)
+_STATUS_RESIDUAL_NOISE_RE = re.compile(
+    r"(?:请问|请|麻烦|帮我|查一下|查询|核实|确认一下|确认|告诉我|"
+    r"这个|这项|这份|该|本|此|一个|一项|一份|"
+    r"标准|规范|文件|文本|版本|"
+    r"并且|而且|同时|另外|以及|并|且|还|"
+    r"回答|说明一下|说明|给出|判断|看看|"
+    r"是不是|是否|是什么|怎么样|怎样|怎么|如何|"
+    r"的吗|了吗|吗|呢|么|的|了|是|有)",
+    flags=re.IGNORECASE,
+)
+_STATUS_CONTEXT_MODIFIER_RE = re.compile(
+    r"(?:截至|截止)(?:今天|今日|目前|现在|当前|本日|\d{4}(?:年|[-/.])\d{1,2}(?:月|[-/.])?\d{0,2}日?)"
+    r"|(?:依据|根据|按照)?[^，。；;？！?]{2,50}?(?:平台|目录|数据库|官网|网站)(?:查询|核实|检索|确认)?",
+    flags=re.IGNORECASE,
+)
+
+
+def normalize_document_title(value: str | None) -> str:
+    """Normalize a user-supplied title for exact identity comparison only."""
+
+    normalized = unicodedata.normalize("NFKC", str(value or "")).strip()
+    normalized = normalized.removeprefix("《").removesuffix("》")
+    return re.sub(r"\s+", "", normalized)
+
+
+def explicit_document_titles(question: str) -> tuple[str, ...]:
+    """Return explicit book-title identities without guessing partial titles."""
+
+    return tuple(
+        dict.fromkeys(
+            title
+            for match in _DOCUMENT_TITLE_RE.finditer(question or "")
+            if (title := normalize_document_title(match.group("title")))
+        )
+    )
+
+
+def _document_status_semantics(question: str) -> tuple[bool, bool, str]:
+    """Return ``(has_status, explicit_status_request, semantic_residue)``.
+
+    The residue is used only as a routing predicate; it never rewrites the user
+    question or becomes answer text.  A named document plus status language and
+    no residue is a pure metadata request.  Residue with an explicit status
+    question is a compound request.  Residue with qualifier-only language such
+    as ``最新版`` is a body request whose admissibility happens to be current.
+    """
+
+    normalized = unicodedata.normalize("NFKC", question or "")
+    without_identity = _EXPLICIT_DOCUMENT_IDENTITY_RE.sub(" ", normalized)
+    has_status = bool(_DOCUMENT_STATUS_SPAN_RE.search(without_identity))
+    explicit_match = _EXPLICIT_DOCUMENT_STATUS_RE.search(without_identity)
+    explicit_status = bool(explicit_match)
+    residue = _DOCUMENT_STATUS_SPAN_RE.sub(" ", without_identity)
+    residue = _STATUS_CONTEXT_MODIFIER_RE.sub(" ", residue)
+    residue = _STATUS_RESIDUAL_NOISE_RE.sub(" ", residue)
+    residue = re.sub(r"[\s，,。；;：:、！？?!（）()《》【】\[\]·—–~～/\\]+", "", residue)
+    if explicit_match and explicit_match.group(0) in {"是否有效", "是否存在"} and residue:
+        # These predicates also describe body behavior ("是否存在某项规定",
+        # "是否有效控制矿体").  They become an independent document-status
+        # question only when syntactically closed before the body predicate.
+        tail = without_identity[explicit_match.end() :]
+        explicit_status = bool(
+            re.match(r"\s*(?:[，,；;。！？?!]|并且|而且|同时|且|并)", tail)
+        )
+    return has_status, explicit_status, residue
+
+
+def is_pure_document_status_question(question: str) -> bool:
+    """Recognize a document-status request, not a body question with a status qualifier.
+
+    ``现行`` and ``最新版`` often constrain which text is admissible while the
+    actual requested fact is a scope, clause, material list or numeric rule.
+    Routing those compound questions to catalog metadata discards the body
+    objective.  A pure status route therefore requires one explicit document
+    identity and rejects every independently requested body-content signal.
+    """
+
+    normalized = unicodedata.normalize("NFKC", question or "")
+    if not _EXPLICIT_DOCUMENT_IDENTITY_RE.search(normalized):
+        return False
+    has_status, _, residue = _document_status_semantics(normalized)
+    return has_status and not residue
+
+
+def is_compound_document_status_question(question: str) -> bool:
+    """Return true when status and body content are separate requested facts."""
+
+    normalized = unicodedata.normalize("NFKC", question or "")
+    if not _EXPLICIT_DOCUMENT_IDENTITY_RE.search(normalized):
+        return False
+    _, explicit_status, residue = _document_status_semantics(normalized)
+    return explicit_status and bool(residue)
+
+
+def _is_explicit_document_status_question(question: str) -> bool:
+    """Return true only for a status predicate bound to one named document.
+
+    Words such as ``现行`` and ``最新版`` also occur as eligibility
+    constraints in catalog/applicability questions (for example, asking which
+    current standard applies).  They become a status-verification intent only
+    when the user supplies an immutable document number or an explicit title.
+    """
+
+    return is_pure_document_status_question(question)
 
 
 @dataclass(frozen=True)
@@ -166,6 +315,21 @@ STRATEGY_REGISTRY: dict[str, RetrievalStrategy] = {
         search_mode="exhaustive",
         deep_recommended=True,
     ),
+    "document_structure_lookup": RetrievalStrategy(
+        strategy_id="scoped_document_outline",
+        document_types=("standard", "national_standard", "industry_standard"),
+        evidence_slots=(
+            "目标标准",
+            "结构根节点",
+            "章节编号",
+            "章节名称",
+            "章节层级",
+            "条件章节",
+            "完整性",
+        ),
+        output_shape="ordered_outline",
+        search_mode="scoped",
+    ),
     "reserve_estimation_basis": RetrievalStrategy(
         strategy_id="reserve_stage_basis",
         document_types=("standard", "national_standard", "industry_standard", "guidance"),
@@ -213,6 +377,7 @@ LEGACY_TO_PRIMARY = {
     "projection_comparison": "cross_document_comparison",
     "clause_comparison": "cross_document_comparison",
     "cross_document_audit": "cross_document_comparison",
+    "document_structure_lookup": "document_structure_lookup",
     "reserve_estimation_basis": "reserve_estimation_basis",
 }
 
@@ -228,6 +393,7 @@ PRIMARY_TO_LEGACY = {
     "eligibility_condition": "general",
     "cross_document_comparison": "projection_comparison",
     "document_inventory": "related_documents",
+    "document_structure_lookup": "document_structure_lookup",
     "reserve_estimation_basis": "reserve_estimation_basis",
     "technical_method": "general",
     "out_of_scope": "general",
@@ -272,6 +438,11 @@ class QueryClassification:
     license_issuer_level: str = "unknown"
     comparison_topic: str | None = None
     comparison_scope: str | None = None
+    # Deterministic/model classification provenance is deliberately generated
+    # by the server.  Model payloads never populate this field.  It is included
+    # in the existing classification payload so API usage logs and retrieval
+    # traces can explain which guard kept or changed a classification.
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_payload(self) -> dict[str, Any]:
         return asdict(self)
@@ -401,6 +572,8 @@ def _comparison_topic(question: str) -> str | None:
 
 
 def _business_action(question: str, primary_intent: str, application_type: str | None, change_subtype: str | None) -> str | None:
+    if primary_intent == "document_structure_lookup":
+        return "列举标准文档结构"
     if primary_intent == "reserve_estimation_basis":
         return "矿产资源储量估算与提交"
     if primary_intent == "service_materials":
@@ -445,8 +618,9 @@ def build_classification(
     confidence: float = 0.72,
 ) -> QueryClassification:
     primary = legacy_primary_intent(legacy_intent)
-    if legacy_intent == "standard_selection" and any(
-        term in question for term in ("还有效", "是否有效", "现行", "废止", "替代", "最新版", "新版本")
+    if (
+        legacy_intent == "standard_selection"
+        and _is_explicit_document_status_question(question)
     ):
         primary = "status_verification"
     if legacy_intent == "related_documents" and any(
@@ -502,9 +676,17 @@ def build_classification(
         secondary = ("service_materials",)
     elif primary == "service_materials" and any(term in question for term in ("流程", "程序", "下一步", "手续")):
         secondary = ("service_workflow",)
+    if (
+        primary != "status_verification"
+        and is_compound_document_status_question(question)
+        and "status_verification" not in secondary
+    ):
+        secondary = (*secondary, "status_verification")
 
     target_entity = None
-    if primary == "reserve_estimation_basis":
+    if primary == "document_structure_lookup":
+        target_entity = "标准文档章节结构"
+    elif primary == "reserve_estimation_basis":
         target_entity = "矿产资源储量估算与转换"
     elif is_mining_right_materials:
         if change_subtype:
@@ -566,6 +748,10 @@ def build_classification(
         license_issuer_level=license_issuer_level,
         comparison_topic=_comparison_topic(question) if primary == "cross_document_comparison" else None,
         comparison_scope="representative" if primary == "cross_document_comparison" else None,
+        diagnostics={
+            "classification_version": CLASSIFICATION_VERSION,
+            "deterministic_primary_intent": primary,
+        },
     )
 
 
@@ -577,6 +763,14 @@ def classification_from_payload(
         return fallback
     primary = str(payload.get("primary_intent") or fallback.primary_intent).strip()
     if primary not in PRIMARY_INTENTS:
+        primary = fallback.primary_intent
+    if fallback.primary_intent == "status_verification":
+        # Document status is a deterministic governance route.  A model cannot
+        # downgrade a pure status request into an ordinary body search.
+        primary = "status_verification"
+    elif primary == "status_verification":
+        # Conversely, a model cannot erase a body objective or inject a status
+        # lookup into qualifier-only text such as "最新版的工程间距".
         primary = fallback.primary_intent
     strategy = strategy_for(primary)
     try:
@@ -612,8 +806,25 @@ def classification_from_payload(
         version=str(payload.get("version") or CLASSIFICATION_VERSION)[:20],
         primary_intent=primary,
         secondary_intents=tuple(
-            value for value in _clean_values(payload.get("secondary_intents"), limit=4) if value in PRIMARY_INTENTS and value != primary
-        ) or fallback.secondary_intents,
+            dict.fromkeys(
+                value
+                for value in (
+                    *fallback.secondary_intents,
+                    *(
+                        item
+                        for item in _clean_values(
+                            payload.get("secondary_intents"), limit=4
+                        )
+                        if item in PRIMARY_INTENTS
+                        and (
+                            item != "status_verification"
+                            or "status_verification" in fallback.secondary_intents
+                        )
+                    ),
+                )
+                if value in PRIMARY_INTENTS and value != primary
+            )
+        ),
         target_entity=_clean_optional(payload.get("target_entity")) or fallback.target_entity,
         mineral=_clean_optional(payload.get("mineral"), 40) or fallback.mineral,
         business_action=_clean_optional(payload.get("business_action")) or fallback.business_action,
@@ -635,6 +846,7 @@ def classification_from_payload(
         license_issuer_level=issuer,
         comparison_topic=_clean_optional(payload.get("comparison_topic")) or fallback.comparison_topic,
         comparison_scope=_clean_optional(payload.get("comparison_scope"), 80) or fallback.comparison_scope,
+        diagnostics=dict(fallback.diagnostics),
     )
     return validate_required_slots(result)
 

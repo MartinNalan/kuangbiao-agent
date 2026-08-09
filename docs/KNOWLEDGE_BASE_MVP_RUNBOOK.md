@@ -112,25 +112,51 @@ Health check:
 curl http://127.0.0.1:18081/knowledge/health
 ```
 
-### Current v4 local production runtime
+### v4 production rollback and local T096 candidate
 
-The current production profile is `hybrid_fixed20_t094_v1` / `v4-hybrid-fixed20-p1fix-t094-v1`. It retains the bounded query-Embedding fallback, duplicate-query single-flight, accepted P1 fixes and the T092 technical-sufficiency Decision shared by Agent and KB. T094 moves the accepted fixed-20 implementation into package-local production modules and binds the complete Python import closure; no historical A/B or Gold module is reachable. Historical deployment snapshots remain available for rollback. Validate the hash-pinned manifest, then select the runtime and Decision version together:
+The deployed private/cloud production runtime remains `hybrid_fixed20_t094_v1` / `v4-hybrid-fixed20-p1fix-t094-v1`. It is the production identity that a pre-T096 backup must preserve, but it is not directly redeployable from the current T096 worktree: files in its pinned Python import closure have changed. The repository default is the locally accepted post-retest candidate `hybrid_fixed20_t096_v1` / `v4-hybrid-fixed20-structure-t096-v1`, Manifest SHA-256 `60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`. T096 reuses the accepted T095 knowledge assets byte-for-byte and binds the repaired Evidence boundary, private reference registry and complete 63-file Python import closure to a fresh identity. The private `.env` still selects T094; neither the repository default, the local acceptance result nor a successful zero-override start authorizes a cloud cutover.
+
+The final ignored T096 Manifest has been rebuilt and replayed twice with the same SHA-256. Any later change to a bound Python file invalidates this acceptance identity and requires another rebuild plus full regression. The accepted default-import gate intentionally supplies no Manifest override:
 
 ```bash
 cd /home/nalanmading/My-project/my-1st-agent
-KNOWLEDGE_RUNTIME_VERSION=v4 \
-V4_RUNTIME_MANIFEST=data/knowledge_base_v4/runtime_private/hybrid_fixed20_t094_v1/runtime_manifest.json \
-TECHNICAL_SUFFICIENCY_DECISION_VERSION=t092 \
-V4_CANDIDATE_DB_PATH=data/knowledge_base_v4/runtime_private/candidates.sqlite \
-KNOWLEDGE_REQUEST_TIMEOUT_SECONDS=20 \
-V4_EMBEDDING_TIMEOUT_SECONDS=3 \
-V4_EMBEDDING_MAX_RETRIES=1 \
-PYTHONPATH=src .venv/bin/python -m uvicorn mining_qa.knowledge_service:app --host 127.0.0.1 --port 18081
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
+  .venv/bin/python -c \
+  'import mining_qa.knowledge_service as ks; print(type(ks.store).__name__, ks.store.health())'
 ```
 
-Check `http://127.0.0.1:18081/knowledge/health`; `runtime_id` must be `v4-hybrid-fixed20-p1fix-t094-v1`, with 156 documents, 23,250 retrieval leaves, 23,250 vectors, `ann_available=false`, and zero knowledge-graph entities/relations. The adapter uses the accepted keyword-plus-Qwen-vector fixed-20 route and preserves the existing Knowledge API response contract. Query Embedding has a separate short budget and falls back to keywords on failure; identical concurrent searches are computed once. A missing, tampered or version-mismatched T092 Decision envelope must stop before Embedding rather than silently falling back to an incompatible answer path. The T094 Manifest must also validate a complete package-local Python import closure with zero reachable `scripts/` files.
+For a local service start using the same repository defaults:
 
-Rollback is explicit: stop the v4 process and select the retained v3 database only for a deliberate recovery operation. Do not rely on an omitted environment variable, because current production-compatible examples select v4 explicitly. Local selection is not authorization to edit a cloud environment or restart the online service.
+```bash
+cd /home/nalanmading/My-project/my-1st-agent
+PYTHONPATH=src .venv/bin/python -m uvicorn \
+  mining_qa.knowledge_service:app --host 127.0.0.1 --port 18081
+```
+
+Check `http://127.0.0.1:18081/knowledge/health`. The accepted T096 candidate must report `runtime_id=v4-hybrid-fixed20-structure-t096-v1`, 156 documents, 23,256 retrieval leaves, 23,256 vectors, `ann_available=false`, and zero knowledge-graph entities/relations. Its Decision remains `TECHNICAL_SUFFICIENCY_DECISION_VERSION=t092`. A missing or changed asset, private registry, Decision envelope or import-closure file must stop startup; the Store must not fall back to a different runtime.
+
+The T096 local deployment preflight is explicit and does not read `.cloud.env`, connect to a server, upload files or restart services:
+
+```bash
+bash scripts/deploy_v4_cloud.sh preflight t096
+```
+
+`bash scripts/deploy_v4_cloud.sh preflight t094` is expected to fail in this
+worktree because the T094 closure is immutable while its imported source files
+have since changed. Do not bypass that check and do not combine the old T094
+Manifest with current source. Reproducing or reinstalling T094 requires a
+separately frozen T094 release package whose code closure and private assets
+have been independently hash-verified.
+
+The T096 public boundary has now been selectively curated: every required
+closure file is tracked and the local `preflight t096` passes. Private assets,
+Gold/real-question fixtures, historical A/B runners, KB repair/OCR scripts and
+unrelated coordination files remain outside that boundary. A cloud cutover is
+still forbidden until the curated production scope is committed, clean,
+separately approved and revalidated; do not confuse a successful local
+preflight with deployment authorization.
+
+Cloud deployment and rollback are separately authorized operations documented in `deploy/README.md`. T096 additionally requires the exact `--confirm-t096-production-cutover` argument and a non-Git, time-bounded external approval record whose `runtime_manifest_sha256` equals the accepted immutable Manifest. Before a T096 cutover, the deployment must create and verify a complete remote `BACKUP_ID`; that backup is the primary operational path back to the deployed T094 state. If it is unavailable, the only supported alternative is the independently frozen and hash-verified T094 release package—not the current T096 worktree. The runtime Manifest itself remains unchanged and keeps build-time deployment flags false. The retained v3 database is a disaster-recovery asset, not an implicit default.
 
 ## Connect The QA API
 

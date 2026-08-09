@@ -5,6 +5,7 @@ from typing import Any
 
 import httpx
 
+from .authority_anchor import canonical_authority_filters
 from .config import Settings
 from .query_understanding import (
     QueryPlan,
@@ -163,9 +164,10 @@ class KnowledgeClient:
 
         effective_plan = plan or understand_query(question)
         kb_plan = structural_evidence_plan(question, effective_plan)
+        governed_filters = canonical_authority_filters(filters)
         payload = {
             "query": question,
-            "filters": filters,
+            "filters": governed_filters,
             "retrieval_plan": kb_plan.to_payload(),
             "options": {
                 "top_k": top_k

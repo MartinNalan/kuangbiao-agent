@@ -5,6 +5,7 @@ import unicodedata
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from .domain_gate import DomainGate
 from .domain_lexicon import matched_lexicon_entries
 from .evidence_text import contains_evidence_anchor_group
 from .governed_query_routing import route_governed_query
@@ -13,6 +14,8 @@ from .query_classification import (
     build_classification,
     classification_from_payload,
     controlled_document_types,
+    is_compound_document_status_question,
+    is_pure_document_status_question,
     legacy_intent_for_primary,
 )
 from .technical_stage_requirements import (
@@ -326,6 +329,17 @@ EXPLORATION_FACTOR_TERMS = ("划分因素", "因素表格", "因素表", "划分
 BASIC_ANALYSIS_TERMS = ("基本分析项目", "基本分析的项目", "基本分析")
 TABLE_OUTPUT_TERMS = ("表格", "因素表", "划分表", "指标表", "工程间距表")
 RELATED_DOCUMENT_TERMS = ("其他文件", "还有哪些文件", "还有什么文件", "其他规定", "还有其他规定")
+DOCUMENT_STRUCTURE_TERMS = (
+    "附录",
+    "附件",
+    "章节",
+    "章目",
+    "编写提纲",
+    "目录",
+    "附图",
+    "附表",
+    "缺章",
+)
 DEFINITION_MARKERS = ("定义", "如何定义", "怎么定义", "是什么意思", "什么是", "概念")
 COMPOUND_DEFINITION_TERMS: dict[str, tuple[str, ...]] = {
     "资源储量": ("资源量", "储量"),
@@ -387,13 +401,16 @@ _SHORT_TYPE_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 _STANDARD_NO_PATTERN = re.compile(
-    r"(?<![A-Z0-9])(?:GB(?:/T)?|DZ/T|TD/T|HJ|AQ|MT/T|YS/T|XB/T|NB/T|EJ/T|SL/T)"
-    r"\s*\d+(?:\.\d+)*-\d{4}(?!\d)",
+    r"(?<![A-Z0-9])(?:GB(?:\s*/\s*T)?|DZ(?:\s*/\s*T)?|TD\s*/\s*T|HJ|AQ|"
+    r"MT\s*/\s*T|YS\s*/\s*T|XB\s*/\s*T|NB\s*/\s*T|EJ\s*/\s*T|SL\s*/\s*T)"
+    r"\s*\d+(?:\s*\.\s*\d+)*\s*-\s*\d{4}(?!\d)",
     flags=re.IGNORECASE,
 )
 _POLICY_NO_PATTERN = re.compile(
-    r"(?:自然资规|国土资(?:厅)?发|国土资规|财建|财综字)\s*[〔\[]\s*\d{4}\s*[〕\]]\s*\d+\s*号"
-    r"|(?:中华人民共和国国务院令|国务院令|国令)\s*第?\s*\d+\s*号",
+    r"(?:自然资规|国土资(?:厅)?发|国土资规|财建|财综字|地发)\s*[〔\[]\s*\d{4}\s*[〕\]]\s*\d+\s*号"
+    r"|(?:中华人民共和国国务院令|国务院令|国令)\s*第?\s*\d+\s*号"
+    r"|(?:中华人民共和国主席令|主席令)\s*第?\s*(?:\d+|[零〇一二三四五六七八九十百千两]+)\s*号"
+    r"|第?\s*(?:\d+|[零〇一二三四五六七八九十百千两]+)\s*号(?:中华人民共和国)?主席令",
     flags=re.IGNORECASE,
 )
 
@@ -450,6 +467,10 @@ class QueryPlan:
     # A separately validated question for deterministic evidence-structure
     # completion. It must never replace lexical_query or semantic_query.
     structural_query: str = ""
+    # One user question may require independent body and official-status
+    # searches.  This transport field identifies the compiled retrieval branch;
+    # it is validated again from the original question when deserialized.
+    retrieval_branch: str = "body"
 
     @property
     def has_candidate_scope(self) -> bool:
@@ -613,6 +634,7 @@ DEFAULT_DOCUMENT_TYPES: dict[str, tuple[str, ...]] = {
     "exploration_type_factors": ("standard", "national_standard", "industry_standard"),
     "basic_analysis_items": ("standard", "national_standard", "industry_standard"),
     "definition_explanation": ("standard", "national_standard", "industry_standard"),
+    "document_structure_lookup": ("standard", "national_standard", "industry_standard"),
     "technical_requirement_sufficiency": ("standard", "national_standard", "industry_standard", "guidance"),
     "technical_test_conformity_verification": ("standard", "national_standard", "industry_standard", "guidance"),
     "technical_stage_requirement": ("standard", "national_standard", "industry_standard", "guidance"),
@@ -635,6 +657,7 @@ PROTECTED_QUERY_INTENTS = {
     "basic_analysis_items",
     "projection_comparison",
     "definition_explanation",
+    "document_structure_lookup",
     "technical_requirement_sufficiency",
     "technical_test_conformity_verification",
     "technical_stage_requirement",
@@ -975,15 +998,21 @@ def query_plan_from_payload(query: str, payload: dict[str, Any] | None) -> Query
     if not payload:
         return apply_semantic_plan(base, None)
     payload_scope_origin = str(payload.get("scope_origin") or "").strip().lower()
+    requested_branch = str(payload.get("retrieval_branch") or "body").strip().lower()
+    status_metadata_branch = bool(
+        requested_branch == "status_metadata"
+        and is_compound_document_status_question(query)
+    )
     payload_retrieval_query = normalize_user_query(str(payload.get("retrieval_query") or ""))
     semantic_target_query = (
         payload_scope_origin == "semantic_target" and bool(payload_retrieval_query)
     )
     if semantic_target_query:
         # A semantic evidence-target query may intentionally explore a second
-        # legal relation. Do not reconstruct the deterministic anchor from the
-        # original question on the KB service. Explicit user scopes never use
-        # this branch and remain protected below.
+        # relation. Do not reconstruct the parent query's deterministic anchor
+        # on the KB service. Explicit user authority is transported separately
+        # in governed Knowledge filters, so the target text can drive ranking
+        # without relaxing the caller's document/clause boundary.
         base = replace(
             base,
             retrieval_query=payload_retrieval_query,
@@ -1032,6 +1061,47 @@ def query_plan_from_payload(query: str, payload: dict[str, Any] | None) -> Query
             confidence=plan.planner_confidence or 0.72,
         ),
     )
+    if plan.intent == "document_structure_lookup" and plan.classification is not None:
+        # A structure request is proven jointly from the original domain,
+        # explicit DZ document identity and outline language.  Model-shaped
+        # transport data cannot downgrade that deterministic route to a generic
+        # body search (or upgrade an unrelated question into it).
+        classification = replace(
+            classification,
+            primary_intent=plan.classification.primary_intent,
+            secondary_intents=plan.classification.secondary_intents,
+            target_entity=plan.classification.target_entity,
+            document_types=plan.classification.document_types,
+            evidence_slots=plan.classification.evidence_slots,
+            output_shape=plan.classification.output_shape,
+        )
+    if (
+        not status_metadata_branch
+        and plan.classification is not None
+        and plan.classification.primary_intent != "status_verification"
+        and classification.primary_intent == "status_verification"
+    ):
+        # Status-only retrieval is a deterministic governance route.  Neither a
+        # model-shaped payload nor a forged branch marker may erase a body fact
+        # which the original question still requests.
+        classification = replace(
+            classification,
+            primary_intent=plan.classification.primary_intent,
+            secondary_intents=plan.classification.secondary_intents,
+            document_types=plan.classification.document_types,
+            evidence_slots=plan.classification.evidence_slots,
+            output_shape=plan.classification.output_shape,
+        )
+    if status_metadata_branch:
+        # The original question independently proves that both facts were
+        # requested.  Preserve the server-compiled metadata sibling across the
+        # private Knowledge API boundary without weakening the rule that an LLM
+        # may not collapse the parent question to metadata-only retrieval.
+        classification = replace(
+            classification,
+            primary_intent="status_verification",
+            secondary_intents=(),
+        )
     if plan.intent == "reserve_estimation_basis" and plan.classification:
         # Saved research plans are untrusted model-shaped payloads.  Preserve
         # the deterministic relation and evidence contract even if an older
@@ -1074,6 +1144,15 @@ def query_plan_from_payload(query: str, payload: dict[str, Any] | None) -> Query
     return replace(
         plan,
         intent=resolved_intent,
+        candidate_title_terms=(
+            () if semantic_target_query else plan.candidate_title_terms
+        ),
+        standard_numbers=(
+            () if semantic_target_query else plan.standard_numbers
+        ),
+        scope_origin=(
+            "semantic_target" if semantic_target_query else plan.scope_origin
+        ),
         target_exploration_type=target_type or plan.target_exploration_type,
         focus_terms=focus_terms or plan.focus_terms,
         document_types=(
@@ -1092,6 +1171,7 @@ def query_plan_from_payload(query: str, payload: dict[str, Any] | None) -> Query
             else bool(payload.get("exhaustive_search", plan.exhaustive_search))
         ),
         structural_query=structural_query,
+        retrieval_branch=("status_metadata" if status_metadata_branch else "body"),
     )
 
 
@@ -1151,23 +1231,7 @@ def is_transfer_decision_query(query: str) -> bool:
 
 
 def is_status_verification_query(query: str) -> bool:
-    normalized = normalize_user_query(query)
-    return any(
-        marker in normalized
-        for marker in (
-            "是否现行",
-            "是否废止",
-            "还有效",
-            "是否有效",
-            "已废止",
-            "被替代",
-            "废止了吗",
-            "最新版",
-            "最新版本",
-            "现行版本",
-            "现在执行哪个版本",
-        )
-    )
+    return is_pure_document_status_question(normalize_user_query(query))
 
 
 _BROAD_CLASSIFICATION_PATTERNS = (
@@ -1221,7 +1285,12 @@ def _standard_numbers(query: str) -> tuple[str, ...]:
     numbers: list[str] = []
     seen = set()
     for match in _STANDARD_NO_PATTERN.finditer(query.upper()):
-        value = re.sub(r"\s+", " ", match.group(0)).strip()
+        value = unicodedata.normalize("NFKC", match.group(0)).upper().strip()
+        value = re.sub(r"\s*/\s*", "/", value)
+        value = re.sub(r"\s*\.\s*", ".", value)
+        value = re.sub(r"\s*-\s*", "-", value)
+        value = re.sub(r"(?<=[A-Z])(?=\d)", " ", value)
+        value = re.sub(r"\s+", " ", value).strip()
         if value not in seen:
             numbers.append(value)
             seen.add(value)
@@ -1232,6 +1301,39 @@ def _standard_numbers(query: str) -> tuple[str, ...]:
             numbers.append(value)
             seen.add(value)
     return tuple(numbers)
+
+
+def document_structure_lookup_signals(query: str) -> tuple[str, ...]:
+    """Return governed signals for a user-scoped natural-resources outline query.
+
+    A standard number alone is insufficient. The original text must also ask
+    about document structure, pass the static domain/abuse gate, and not place
+    the request in an explicitly unrelated document domain.
+    """
+
+    normalized = normalize_user_query(query)
+    if not normalized or not DomainGate().check(normalized).in_scope:
+        return ()
+    natural_resources_numbers = tuple(
+        number
+        for number in _standard_numbers(normalized)
+        if re.sub(r"\s+", "", number).upper().startswith("DZ")
+    )
+    if not natural_resources_numbers:
+        return ()
+    signals = [term for term in DOCUMENT_STRUCTURE_TERMS if term in normalized]
+    if re.search(
+        r"(?<![A-Z0-9])(?:[A-ZＡ-Ｚ]\s*[.．]\s*\d+)"
+        r"(?:\s*[—–~～至-]\s*(?:[A-ZＡ-Ｚ]\s*[.．]\s*)?\d+)?",
+        normalized,
+        re.I,
+    ):
+        signals.append("numbered_section_reference")
+    return tuple(dict.fromkeys(signals))
+
+
+def is_document_structure_lookup_query(query: str) -> bool:
+    return bool(document_structure_lookup_signals(query))
 
 
 def is_context_dependent_follow_up(query: str) -> bool:
@@ -1398,6 +1500,8 @@ def understand_query(query: str) -> QueryPlan:
     has_license = any(term in normalized for term in LICENSE_TERMS)
     guide_titles = service_guide_title_terms(normalized)
     has_reserve_estimation_basis = is_reserve_estimation_basis_query(normalized)
+    document_structure_signals = document_structure_lookup_signals(normalized)
+    has_document_structure_lookup = bool(document_structure_signals)
     has_reserve_filing_materials = is_reserve_filing_materials_query(normalized)
     post_filing_license_steps = is_post_filing_license_steps_query(normalized)
     has_mining_right_change_materials = any(
@@ -1507,7 +1611,11 @@ def understand_query(query: str) -> QueryPlan:
     candidate_titles: list[str] = []
     intent = "general"
     retrieval_terms: list[str] = []
-    explicit_standards = list(_standard_numbers(normalized))
+    # A document number mentioned only inside a meta-level exclusion (for
+    # example “不要用自然资规〔2023〕4号替代”) is a negative constraint, not a
+    # user authority scope.  Promoting it to an explicit scope would suppress
+    # the very technical standards the user asked us to查证.
+    explicit_standards = list(_standard_numbers(focus_text))
     standards = list(explicit_standards)
     focus_terms: list[str] = []
     output_mode = "table" if any(term in normalized for term in TABLE_OUTPUT_TERMS) else "default"
@@ -1517,7 +1625,23 @@ def understand_query(query: str) -> QueryPlan:
         extract_definition_request(normalized)
     )
 
-    if target_terms:
+    if has_document_structure_lookup:
+        intent = "document_structure_lookup"
+        search_mode = "scoped"
+        output_mode = "table"
+        focus_terms.extend(document_structure_signals)
+        retrieval_terms.extend(
+            [
+                normalized,
+                *explicit_standards,
+                *document_structure_signals,
+                "章节编号",
+                "章节名称",
+                "章节层级",
+                "条件章节",
+            ]
+        )
+    elif target_terms:
         intent = "definition_explanation"
         preferred_titles = [
             value
@@ -1948,6 +2072,21 @@ def understand_query(query: str) -> QueryPlan:
         document_types=document_types,
         license_issuer_level=license_issuer,
     )
+    if intent == "document_structure_lookup":
+        domain_decision = DomainGate().check(normalized)
+        classification = replace(
+            classification,
+            diagnostics={
+                **classification.diagnostics,
+                "decision_source": "deterministic_joint_guard",
+                "decision_reason": "explicit_user_dz_document_structure",
+                "domain_gate_reason": domain_decision.reason,
+                "domain_gate_matched_terms": tuple(domain_decision.matched_terms),
+                "explicit_standard_numbers": tuple(explicit_standards),
+                "structure_signals": tuple(document_structure_signals),
+                "scope_origin": "user",
+            },
+        )
     legacy_retrieval_query = " ".join(deduped_terms)
     governed_retrieval_query = (
         governed_route.lexical_query

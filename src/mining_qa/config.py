@@ -1,13 +1,11 @@
 from functools import lru_cache
 from pathlib import Path
 
-from dotenv import load_dotenv
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(PROJECT_ROOT / ".env")
 
 
 class Settings(BaseSettings):
@@ -55,7 +53,11 @@ class Settings(BaseSettings):
     )
     query_planner_enabled: bool = Field(default=True, alias="QUERY_PLANNER_ENABLED")
     technical_sufficiency_decision_version: str = Field(
-        default="t090",
+        # T094 and every accepted successor bind the shared T092 decision
+        # envelope.  A clean checkout must therefore fail consistently with
+        # the selected v4 runtime instead of silently emitting the obsolete
+        # T090 request contract when no private .env has been installed yet.
+        default="t092",
         alias="TECHNICAL_SUFFICIENCY_DECISION_VERSION",
     )
     unified_query_planning_enabled: bool = Field(

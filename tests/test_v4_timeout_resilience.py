@@ -105,6 +105,11 @@ class _PrimaryFailureThenEmptySuccess:
                 "has_clause_level_evidence": False,
                 "needs_web_supplement": True,
                 "notes": ["synthetic empty supplement"],
+                "knowledge_snapshot": {
+                    "evidence_runtime_id": "runtime-timeout-synthetic",
+                    "corpus_snapshot_id": "corpus-timeout-synthetic",
+                    "evidence_contract_version": "1.1",
+                },
             }
         )
 
@@ -126,7 +131,12 @@ class _TwoRoutePlanner:
 
 class V4EmbeddingResilienceTests(unittest.TestCase):
     def test_t094_runtime_uses_the_clean_store_contract(self) -> None:
-        from mining_qa import knowledge_service
+        # Importing the service constructs the configured store.  Isolate that
+        # module-level side effect from whichever private v4 manifest the local
+        # developer environment currently selects; this test exercises the
+        # explicit T094 build_store branch below.
+        with patch.dict(os.environ, {"KNOWLEDGE_RUNTIME_VERSION": "v3"}):
+            from mining_qa import knowledge_service
 
         manifest = json.dumps({"runtime_id": "v4-hybrid-fixed20-p1fix-t094-v1"})
         sentinel = object()
@@ -236,10 +246,18 @@ class AgentKnowledgeFailureTests(unittest.IsolatedAsyncioTestCase):
         response = await agent.ask(AskRequest(question=QUESTION))
 
         self.assertEqual(knowledge.calls, 2)
-        self.assertEqual(response.status, "queued_for_enrichment")
+        self.assertEqual(response.status, "insufficient_evidence")
+        self.assertEqual(response.reason_codes, ["retrieval_miss"])
+        self.assertIsNone(response.knowledge_gap_task)
+        self.assertEqual(agent.gap_tasks.calls, 0)
         self.assertEqual(response.retrieval.query_count, 1)
         self.assertIn("部分检索查询执行失败", " ".join(response.limitations.notes))
+        self.assertNotIn("知识库是否已入库", response.answer)
         self.assertEqual(agent.trace.rows[0]["knowledge_errors"][0]["primary"], True)
+        self.assertEqual(
+            agent.trace.rows[0]["knowledge_errors"][0]["error_type"],
+            "ReadTimeout",
+        )
 
     async def test_structured_evidence_mode_reuses_failure_guards_without_creating_gap_task(self) -> None:
         agent = self._agent()

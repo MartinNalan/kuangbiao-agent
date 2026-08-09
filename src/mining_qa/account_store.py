@@ -68,6 +68,14 @@ class ActiveResearchTaskError(AccountStoreError):
         self.task_id = task_id
 
 
+class IdempotencyConflictError(AccountStoreError):
+    """An idempotency key was already bound to a different request payload."""
+
+
+class IdempotencyInProgressError(AccountStoreError):
+    """The first request for an idempotency key has not completed yet."""
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -381,6 +389,20 @@ class AccountStore:
                     FOREIGN KEY (resolved_by) REFERENCES users(user_id) ON DELETE SET NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS idempotency_records (
+                    owner_id TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    key_hash TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    response_status INTEGER,
+                    response_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    PRIMARY KEY (owner_id, endpoint, key_hash)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_email_verifications_email_created
                     ON email_verifications(email, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
@@ -400,6 +422,8 @@ class AccountStore:
                 CREATE INDEX IF NOT EXISTS idx_feedback_request ON answer_feedback(request_id);
                 CREATE INDEX IF NOT EXISTS idx_quota_adjustments_user_created
                     ON quota_adjustments(user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_idempotency_expires
+                    ON idempotency_records(expires_at);
                 """
             )
             self._ensure_column(connection, "users", "daily_limit", "INTEGER NOT NULL DEFAULT 10")
@@ -440,6 +464,178 @@ class AccountStore:
         columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
         if column not in columns:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def begin_idempotent_request(
+        self,
+        *,
+        owner_id: str,
+        endpoint: str,
+        idempotency_key: str,
+        request_hash: str,
+        ttl_seconds: int = 24 * 60 * 60,
+        pending_timeout_seconds: int = 15 * 60,
+    ) -> dict[str, Any]:
+        """Atomically claim an idempotency key or return its stored response.
+
+        Only a SHA-256 digest of the caller-provided key is persisted. A
+        completed record remains replayable for 24 hours by default. A pending
+        record is reclaimed only after a conservative timeout so a process
+        crash cannot leave the key unusable for the whole replay window.
+        """
+
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now = now_dt.isoformat()
+        expires_at = (now_dt + timedelta(seconds=max(1, int(ttl_seconds)))).isoformat()
+        stale_before = (
+            now_dt - timedelta(seconds=max(1, int(pending_timeout_seconds)))
+        ).isoformat()
+        key_hash = hash_token(idempotency_key)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "DELETE FROM idempotency_records WHERE expires_at <= ?",
+                (now,),
+            )
+            row = connection.execute(
+                """
+                SELECT request_hash, state, response_status, response_json,
+                       created_at, updated_at, expires_at
+                FROM idempotency_records
+                WHERE owner_id = ? AND endpoint = ? AND key_hash = ?
+                """,
+                (owner_id, endpoint, key_hash),
+            ).fetchone()
+            if row is not None:
+                if row["request_hash"] != request_hash:
+                    connection.commit()
+                    raise IdempotencyConflictError(idempotency_key)
+                if row["state"] == "completed":
+                    try:
+                        response_body = json.loads(row["response_json"] or "")
+                        response_status = int(row["response_status"])
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        connection.commit()
+                        raise IdempotencyInProgressError(idempotency_key)
+                    connection.commit()
+                    return {
+                        "state": "replay",
+                        "response_status": response_status,
+                        "response_body": response_body,
+                        "created_at": row["created_at"],
+                        "expires_at": row["expires_at"],
+                    }
+                if row["state"] == "pending" and row["updated_at"] <= stale_before:
+                    connection.execute(
+                        """
+                        UPDATE idempotency_records
+                        SET state = 'pending', response_status = NULL,
+                            response_json = NULL, updated_at = ?, expires_at = ?
+                        WHERE owner_id = ? AND endpoint = ? AND key_hash = ?
+                        """,
+                        (now, expires_at, owner_id, endpoint, key_hash),
+                    )
+                    connection.commit()
+                    return {"state": "claimed", "reclaimed": True, "expires_at": expires_at}
+                connection.commit()
+                raise IdempotencyInProgressError(idempotency_key)
+
+            connection.execute(
+                """
+                INSERT INTO idempotency_records(
+                    owner_id, endpoint, key_hash, request_hash, state,
+                    created_at, updated_at, expires_at
+                ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+                """,
+                (owner_id, endpoint, key_hash, request_hash, now, now, expires_at),
+            )
+            connection.commit()
+        return {"state": "claimed", "reclaimed": False, "expires_at": expires_at}
+
+    def complete_idempotent_request(
+        self,
+        *,
+        owner_id: str,
+        endpoint: str,
+        idempotency_key: str,
+        request_hash: str,
+        response_status: int,
+        response_body: dict[str, Any],
+        ttl_seconds: int = 24 * 60 * 60,
+    ) -> None:
+        """Persist the response that future matching retries must replay."""
+
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now = now_dt.isoformat()
+        expires_at = (now_dt + timedelta(seconds=max(1, int(ttl_seconds)))).isoformat()
+        key_hash = hash_token(idempotency_key)
+        encoded = json.dumps(
+            response_body,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT request_hash, state FROM idempotency_records
+                WHERE owner_id = ? AND endpoint = ? AND key_hash = ?
+                """,
+                (owner_id, endpoint, key_hash),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                raise ResourceNotFoundError("idempotency claim")
+            if row["request_hash"] != request_hash:
+                connection.commit()
+                raise IdempotencyConflictError(idempotency_key)
+            if row["state"] == "completed":
+                connection.commit()
+                return
+            connection.execute(
+                """
+                UPDATE idempotency_records
+                SET state = 'completed', response_status = ?, response_json = ?,
+                    updated_at = ?, expires_at = ?
+                WHERE owner_id = ? AND endpoint = ? AND key_hash = ?
+                """,
+                (
+                    int(response_status),
+                    encoded,
+                    now,
+                    expires_at,
+                    owner_id,
+                    endpoint,
+                    key_hash,
+                ),
+            )
+            connection.commit()
+
+    def abandon_idempotent_request(
+        self,
+        *,
+        owner_id: str,
+        endpoint: str,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> None:
+        """Release an unfinished claim after an exception or rejected request."""
+
+        with self._connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM idempotency_records
+                WHERE owner_id = ? AND endpoint = ? AND key_hash = ?
+                  AND request_hash = ? AND state = 'pending'
+                """,
+                (
+                    owner_id,
+                    endpoint,
+                    hash_token(idempotency_key),
+                    request_hash,
+                ),
+            )
+            connection.commit()
 
     def user_count(self) -> int:
         with self._connect() as connection:

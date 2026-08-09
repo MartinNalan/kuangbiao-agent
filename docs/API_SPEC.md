@@ -60,17 +60,42 @@ Verification codes expire after 10 minutes by default. Sending is limited by per
 
 ## POST /api/evidence
 
-This authenticated endpoint is the public evidence boundary for downstream agents. It uses the same T085 question understanding and prepared retrieval plan, hybrid retrieval, evidence reranking, authority guards, and sufficiency checks as `/api/ask`, then stops before final answer synthesis. It never exposes private `/knowledge/*` routes or unrestricted corpus content.
+This authenticated endpoint is the public evidence boundary for downstream agents. It uses the same question understanding, prepared retrieval plan, hybrid retrieval, evidence reranking, authority guards, and sufficiency checks as `/api/ask`, then stops before final answer synthesis. It never exposes private `/knowledge/*` routes or unrestricted corpus content.
+
+This worktree implements public Evidence **schema version `1.1`**. FastAPI generates `/openapi.json` from the live Pydantic models; this repository does not maintain a second static OpenAPI file. T096 is a locally accepted post-retest candidate (Manifest SHA-256 `60086652d36e8f6ca6658c8f6305d2abefdd534fec9182d5516733bd3c015236`) and has not replaced the cloud service. Callers must inspect the target instance's live OpenAPI, response `schema_version`, and `knowledge_snapshot` before assuming that an endpoint supports this contract. T094 remains the deployed private/cloud production identity, but it is not directly redeployable from this T096 worktree; restoring it requires the verified pre-cutover `BACKUP_ID` or an independently frozen and hash-verified T094 release package.
+
+### Request
+
+The public request accepts:
+
+- `question`: required, 1 to 4,000 characters;
+- `session_id`: optional correlation value; see the session semantics below;
+- `filters.domain`: optional domain hint;
+- `filters.document_types`: optional document-type hints;
+- `filters.standard_numbers`: at most eight governed document numbers;
+- `filters.authority_refs`: at most 50 explicit `{standard_no, clause_no}` pairs;
+- `filters.clause_ranges`: at most eight `{standard_no, start_clause, end_clause}` ranges. Each range must be ascending, stay under one direct parent, and contain no more than 50 leaves; the complete expanded request is also capped at 50 paired references.
+
+Document numbers and clause numbers are normalized before retrieval, but independent standard and clause lists are never combined as a Cartesian product. `authority_refs` is the canonical exact form. A clause range expands only into paired leaves under its own standard. The exact leaf must exist in the bound snapshot; a parent such as `6.5` is not accepted as a substitute for `6.5.3`.
+
+Public filters are hard scope, not ranking hints. If they contradict a standard or clause explicitly written in `question`, the service returns HTTP 409 with `detail.code=AUTHORITY_SCOPE_CONFLICT`; it does not silently replace either scope. `applied_filters` reports the normalized scope that actually reached preflight and retrieval, including whether exact authority routing was active. Unknown top-level or nested fields return HTTP 422. Proposed fields from older guides, including `requirements`, `evidence_slots`, and a loose `clause_no` filter, are not implemented and are therefore rejected.
 
 Request:
 
 ```json
 {
-  "question": "哪个标准规定了金矿基本工程间距？",
+  "question": "请依据DZ/T 0205-2020第F.1条核对金矿基本工程间距。",
   "session_id": "optional-correlation-id",
   "filters": {
     "domain": "mineral_resources",
-    "document_types": ["standard"]
+    "document_types": ["standard"],
+    "standard_numbers": ["DZ/T 0205-2020"],
+    "authority_refs": [
+      {
+        "standard_no": "DZ/T 0205-2020",
+        "clause_no": "F.1"
+      }
+    ]
   }
 }
 ```
@@ -79,18 +104,21 @@ Ready response:
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "request_id": "req_xxx",
+  "trace_id": "trace_xxx",
   "session_id": "session-id",
-  "question": "哪个标准规定了金矿基本工程间距？",
-  "retrieval_question": "哪个标准规定了金矿基本工程间距？",
+  "question": "请依据DZ/T 0205-2020第F.1条核对金矿基本工程间距。",
+  "retrieval_question": "请依据DZ/T 0205-2020第F.1条核对金矿基本工程间距。",
   "status": "ready",
   "answerable": true,
   "sources": [
     {
       "document_id": "stable-document-id",
-      "unit_id": "stable-unit-id",
-      "chunk_id": "stable-retrieval-id",
+      "unit_id": "stable-retrieval-unit-id",
+      "retrieval_unit_id": "stable-retrieval-unit-id",
+      "content_unit_ids": ["stable-content-unit-id"],
+      "chunk_id": null,
       "title": "文件名称",
       "standard_no": "DZ/T 0205-2020",
       "chapter": "F.1",
@@ -101,11 +129,80 @@ Ready response:
       "retrieval_routes": ["full_text", "vector"],
       "source_type": "local_kb",
       "text_access": "ocr_text",
-      "validation_status": "approved"
+      "validation_status": "approved_for_service",
+      "effective_status": "current"
     }
   ],
   "evidence_targets": ["核心结论"],
   "missing_evidence": [],
+  "target_coverage": [
+    {
+      "target_id": "target-01-0123456789ab",
+      "label": "核心结论",
+      "required": true,
+      "status": "covered",
+      "required_refs": [
+        {
+          "standard_no": "DZ/T 0205-2020",
+          "clause_no": "F.1"
+        }
+      ],
+      "covered_source_indices": [1],
+      "missing_refs": []
+    }
+  ],
+  "evidence_relations": [
+    {
+      "relation": "supports",
+      "target_id": "target-01-0123456789ab",
+      "source_indices": [1],
+      "comparison_dimension": null,
+      "applicability_scope": null,
+      "condition": null,
+      "sides": [],
+      "governed": true
+    }
+  ],
+  "reason_codes": [],
+  "knowledge_snapshot": {
+    "evidence_runtime_id": "opaque-runtime-id",
+    "corpus_snapshot_id": "opaque-corpus-snapshot-id",
+    "evidence_contract_version": "1.1",
+    "runtime_manifest_sha256": "opaque-runtime-manifest-digest",
+    "application_version": "3.2.0",
+    "asset_snapshot_id": "opaque-asset-snapshot-id",
+    "algorithm_snapshot_id": "opaque-algorithm-snapshot-id",
+    "retrieval_build_id": "retrieval-units-sha256:opaque-digest",
+    "retrieval_units_sha256": "opaque-retrieval-digest",
+    "fts_build_id": "fts-sha256:opaque-digest",
+    "fts_index_sha256": "opaque-fts-digest",
+    "vector_build_id": "vectors-sha256:opaque-digest",
+    "vector_index_sha256": "opaque-vector-digest",
+    "structure_build_id": "structure-sha256:opaque-digest",
+    "structure_index_sha256": "opaque-structure-digest",
+    "decision_version": "t092",
+    "decision_sha256": "opaque-decision-digest",
+    "runtime_import_closure_sha256": "opaque-import-closure-digest",
+    "private_reference_registry_sha256": "opaque-private-reference-registry-digest"
+  },
+  "applied_filters": {
+    "domain": "mineral_resources",
+    "document_types": ["standard"],
+    "standard_numbers": ["DZ/T0205-2020"],
+    "authority_refs": [
+      {
+        "standard_no": "DZ/T0205-2020",
+        "clause_no": "F.1"
+      }
+    ],
+    "clause_ranges": [],
+    "scope_origin": "merged",
+    "exact_authority_scope": true
+  },
+  "document_structure": null,
+  "norm_comparison_status": "not_applicable",
+  "manual_review_required": false,
+  "recommended_action": null,
   "retrieval": {
     "full_text_hits": 5,
     "vector_hits": 8,
@@ -120,13 +217,190 @@ Ready response:
     "notes": []
   },
   "confidence": "medium",
-  "quota_cost": 1
+  "quota_cost": 1,
+  "quota": {
+    "date": "2026-08-07",
+    "daily_limit": 10,
+    "bonus": 0,
+    "effective_limit": 10,
+    "used": 1,
+    "reserved": 0,
+    "remaining": 9,
+    "consumed": true,
+    "consumed_units": 1
+  }
 }
 ```
 
-`status` is `ready`, `insufficient_evidence`, `out_of_scope`, or `clarification_required`. A downstream model may synthesize a conclusion only when `status=ready` and `answerable=true`; every factual statement must remain traceable to `sources`. The endpoint has no `answer` field and does not invoke the final answer model. `missing_evidence` lists unresolved required evidence targets.
+### Decision gate and status semantics
+
+`status` is `ready`, `insufficient_evidence`, `out_of_scope`, or `clarification_required`. The endpoint has no `answer` field and does not invoke the final answer model.
+
+`status=ready && answerable=true` is the necessary evidence-completeness gate. It means every required target has been covered after final source filtering and governance; it does not mean a cross-document normative difference has been automatically adjudicated. For unattended normative synthesis, the caller must additionally require `manual_review_required=false`. A response may therefore be `ready` and `answerable=true` while still requiring human review.
+
+| Status | `answerable` | Caller action |
+| --- | --- | --- |
+| `ready` | `true` | Use only the returned sources; if `manual_review_required=true`, stop automatic adjudication and send the package to a reviewer. |
+| `insufficient_evidence` | `false` | Do not form a normative conclusion; inspect `reason_codes`, `target_coverage`, and `missing_evidence`. |
+| `out_of_scope` | `false` | Stop; no KB retrieval or quota consumption occurs. |
+| `clarification_required` | `false` | Ask for a complete clarified question and resubmit; no KB retrieval or quota consumption occurs. |
+
+`limitations.has_clause_level_evidence` is deliberately narrower than overall sufficiency. It is `true` when at least one returned source satisfies the clause-level direct-evidence audit invariant. A partially covered request can therefore have `has_clause_level_evidence=true` while `status=insufficient_evidence` and `answerable=false`.
+
+### Evidence targets and reason codes
+
+`target_coverage` is the machine-readable coverage result after final source filtering. `target_id` is the stable request-local identifier; `label` is display text and may change without changing target identity. `covered_source_indices` uses one-based indices into the final `sources` array. `status` is `covered`, `partial`, `missing`, or `optional`. `required_refs` and `missing_refs` preserve each governed `standard_no + clause_no` pair rather than combining independent arrays. `missing_evidence` remains the compact display-label list for compatibility; new clients should use `target_coverage` for decisions.
+
+For insufficient results, `reason_codes` can contain:
+
+| Code | Meaning |
+| --- | --- |
+| `snapshot_document_absent` | The requested document is verified as absent from the bound corpus snapshot. |
+| `snapshot_clause_absent` | The requested exact clause is absent from the bound snapshot; a parent clause is not substituted. |
+| `retrieval_miss` | A required paired reference never entered the merged candidate pool; for semantic-only targets, no candidate could cover the target. |
+| `target_mapping_failure` | A required reference reached the merged candidate pool but did not bind to a final auditable Source; semantic-only targets use the same conservative mapping class when candidates exist. |
+| `structure_incomplete` | A requested document subtree has an unresolved missing, duplicate, ordering, or parent/child anomaly. |
+| `governance_blocked` | Candidate text exists but fails authority, validation, effective-status, or direct-text requirements. |
+| `planner_or_reranker_error` | Planning or evidence review failed and required targets remain uncovered. |
+| `knowledge_service_unavailable` | The private knowledge service did not return a usable response within the safe boundary. |
+| `decision_integrity_error` | A mandatory snapshot/handshake is missing, or a hash- or runtime-bound deterministic decision failed its integrity check. |
+| `exhaustive_research_required` | The question asks for corpus-wide completeness that the synchronous Evidence pool cannot prove; use the structured research recommendation. |
+
+Only `snapshot_document_absent` is an ordinary document-ingestion gap. Retrieval, mapping, structure, governance, service, and decision-integrity failures must not be reported or queued as if the document were simply missing.
+
+### Evidence relations and recommended action
+
+`evidence_relations` uses one-based indices into the final public `sources` array, after trimming and governance. It never exposes or trusts a stale retrieval-candidate index.
+
+- `supports` is derived from audited `target_coverage` and binds a target to its final Sources;
+- `limits` and `exception` are emitted only from a governed target role or an explicitly governed relation payload;
+- `conflicts` requires a complete approved proof bound to the current corpus snapshot, with a proof ID, conflict/review status, a comparison dimension, and at least two `sides`. Each side separately preserves its `source_indices`, `applicability_scope`, and optional `condition`. Every proof reference must uniquely resolve to one final auditable Source through both a normative locator and an immutable asset locator, with a matching `quote_sha256`.
+
+The raw `governed=true` property is only a transport marker and is never sufficient approval. Claimed candidate/final indices, keyword proximity, wording differences, model inference, or an incomplete payload cannot create a `conflicts` edge. An unresolved comparison remains `conflict_or_uncertain`; a proven `conflicts` relation also forces `manual_review_required=true`. GeoWiki preserves both sides and does not choose a rule for the downstream reviewer.
+
+When automatic use must stop and the next safe step is known, `recommended_action` is an object:
+
+| Field | Meaning |
+| --- | --- |
+| `code` | Stable action family: `supplement_snapshot`, `repair_retrieval_or_mapping`, `repair_document_structure`, `resolve_governance`, `retry_planning_or_reranking`, `async_research`, or `manual_review`. |
+| `method` | Execution lane: `knowledge_governance`, `deterministic_structure_lookup`, `retry_current_request`, `async_research`, or `manual_review`. |
+| `reason_codes` | Public reason codes that caused the recommendation. |
+| `message` | Human-readable explanation; not a substitute for the stable fields. |
+| `endpoint` | Currently `/api/research/tasks` only when asynchronous research is recommended; otherwise `null`. |
+| `blocking` | `true` means the caller must not form an automatic normative conclusion before completing the action. |
+
+A synchronous request for a corpus-wide exhaustive list safely returns `exhaustive_research_required` and an `async_research` recommendation unless a governed deterministic structure result already proves completeness. The Evidence endpoint does not create the research task automatically.
+
+### Governed document structure
+
+A question that explicitly identifies one governed standard and one appendix or section can enter the protected `document_structure_lookup` route through the same `POST /api/evidence` endpoint. For example:
+
+```json
+{
+  "question": "请依据 DZ/T 0033-2020 附录C，完整列出勘探报告C.1—C.15的章节编号和名称"
+}
+```
+
+The route remains subject to the normal domain gate, authority validation, account rate limit, one-unit Evidence quota, trace, and governance checks. After the document and parent are resolved, it reads one manifest-bound subtree in source order. It does not use Embedding, FTS ranking, fixed-20 truncation, or model reranking to decide which children survive.
+
+For a structure request, `document_structure` contains:
+
+| Field | Contract |
+| --- | --- |
+| `document_id` | The single governed document from which the subtree was enumerated. |
+| `standard_no` | The verified standard number for that document. |
+| `parent` | The requested appendix or section parent, such as `附录C`. |
+| `expected_range` | The manifest-declared direct-child range, such as `C.1—C.15`. |
+| `complete` | `true` only when every expected heading is present exactly once, in source order, mapped to a source unit, and no unresolved structure anomaly remains. |
+| `items` | Direct children in source order. Each item has `node_id`, structure `unit_id`, `content_unit_ids`, `clause_no`, `title`, `parent_clause_no`, `level`, one-based `order`, nullable positive `page`, and `node_role`. |
+| `anomalies` | Structured missing, duplicate, ordering, scope, mapping, or governance anomalies. Empty when `complete=true`. |
+
+The `unit_id` inside a structure item is the source content-unit locator for that structure node, not the schema-1.0 `Source.unit_id` compatibility field. The parallel `sources` array continues to use the normal schema-1.1 retrieval/content locator split and provides the auditable quotations for those nodes.
+
+A complete structure package can be `ready` only when `complete=true`, every returned structure source passes the direct-evidence invariant, and the normal Evidence target/snapshot gates also pass. `complete=false` returns `answerable=false` with `structure_incomplete`, or `governance_blocked` when document governance is the cause. A mismatched standard or parent never falls back to a known outline.
+
+The local T096 candidate reuses the verified T095 single-document structure assets for `DZ/T 0033-2020`, including `附录C` C.1—C.15, while binding the repaired Evidence boundary to a new complete import closure. Its authoritative local-acceptance identity is the final Git-ignored T096 Manifest `60086652...c015236` and acceptance record; a changing worktree must not reuse that identity after any bound source changes. The selectively curated public Git boundary now passes `preflight t096`, but `local_shadow_ready` still does not mean T096 has replaced the deployed T094 runtime or authorize a push/deployment. The contract is intentionally not a bulk corpus-export interface: callers cannot enumerate arbitrary documents, cross-document trees, raw pages, or unrestricted full text through this field.
+
+### Source locator compatibility and auditability
+
+Schema 1.1 makes retrieval and provenance locators explicit:
+
+- `unit_id` retains its schema-1.0 compatibility meaning as the retrieval-leaf locator;
+- `retrieval_unit_id` is the explicit retrieval-leaf identifier and should be used for retrieval diagnostics;
+- `content_unit_ids` contains the governed source content unit or units behind the retrieval leaf; a cross-page or composed retrieval leaf can map to more than one content unit;
+- `chunk_id` remains optional and does not replace content-unit provenance.
+
+Do not assume that `retrieval_unit_id` and a member of `content_unit_ids` are equal. New audit integrations should store all three compatibility fields they receive and use `content_unit_ids` to trace source provenance.
+
+`standard_no` is nullable because some governed official materials, such as service guides, have no standard or document number. Locator requirements depend on the source:
+
+- a numbered standard or official document uses `standard_no` plus `clause_no` or `section_path`;
+- an unnumbered official document uses stable `document_id` plus `clause_no` or `section_path`.
+
+Both forms require one document locator and one internal-position locator. A title, URL, or quotation alone is not an auditable reference. Public `authority_refs` remain restricted to numbered `standard_no + clause_no` pairs; callers constrain an unnumbered source through the standalone question and other supported document filters rather than inventing a number.
+
+Every Source exposed by a `ready` response, including optional context, has:
+
+- a non-empty `document_id`;
+- a stable retrieval locator and at least one `content_unit_ids` entry;
+- a non-empty `chapter` or `section_path`;
+- a non-empty direct `quote`;
+- direct-text access (`html_text`, `pdf_text`, or governed `ocr_text`);
+- an approved service-validation status;
+- a current/effective governance status.
+
+Metadata-only, unavailable, unapproved, historical, unlocatable, or otherwise ungoverned background material may remain in internal discovery/diagnostic candidates, but it is removed before the public `ready` boundary. It cannot cover a required target or be mixed into a ready response's `sources`.
+
+Stable locators for private unnumbered materials are not embedded in public source code. A Git-ignored private reference registry maps semantic aliases to snapshot-specific document/position locators. The local T096 candidate contains two governed aliases and four references. Its exact digest is pinned by the selected runtime Manifest and returned knowledge snapshot rather than duplicated as a mutable documentation constant. Missing files, unknown aliases, duplicates, cardinality drift, hash drift, or snapshot mismatch fail closed before retrieval; title search and nearby-document fallback are not used.
+
+### Knowledge snapshot, comparison, and tracing
+
+`knowledge_snapshot` binds the response to an opaque `evidence_runtime_id`, `corpus_snapshot_id`, and `evidence_contract_version`. Those three fields are required, non-empty producer declarations and the minimum ready gate; the Agent does not infer, insert, or repair a missing version. Schema 1.1 also exposes `runtime_manifest_sha256`, `application_version`, asset and algorithm snapshot IDs, retrieval/FTS/vector/structure build IDs and SHA-256 values, the deterministic decision version and SHA-256, the runtime import-closure SHA-256, and `private_reference_registry_sha256`. A field can be `null` when that asset does not participate in the selected runtime; for the T096 structure runtime, all participating fields, including the Manifest and private-reference digests, are expected to be populated. Clients must persist the complete object and compare fields as opaque identities rather than parse build meaning from their strings. Missing/unknown contract versions or any cross-round runtime, corpus, or contract-version conflict fail closed with no `ready` result.
+
+Every retrieval result participating in one bundle must report the same complete snapshot payload. A missing or inconsistent snapshot safely becomes `insufficient_evidence` with `decision_integrity_error`. Pre-retrieval stops such as clarification or out-of-scope classification, a catalog preflight rejection, and a total knowledge-service outage can return the snapshot as `null`. A normal insufficient result retains the snapshot when the knowledge service supplied a consistent identity.
+
+For explicit cross-standard comparison questions:
+
+- `not_applicable`: the request is not a normative comparison;
+- `equivalent`: equivalence has deterministic evidence under the same comparison dimension, scope, and conditions;
+- `conflict_or_uncertain`: a material conflict exists or equivalence cannot be proved from the governed evidence.
+
+Automatic `equivalent` requires an approved proof bound to the same corpus snapshot, with a comparison dimension, applicability scope, conditions, normalized effect, paired source references, and matching quote hashes. Literal quote equality alone is insufficient because identical wording can operate under different scopes. `conflict_or_uncertain` always sets `manual_review_required=true`. GeoWiki does not compress an unresolved difference into a merged rule. The relation graph described above provides source bindings, but it does not weaken this independent comparison gate.
+
+`request_id` identifies the original public API call and quota/audit record. `trace_id` identifies its internal retrieval trace. Both are returned and written together so operators can trace in either direction. Neither value is an idempotency key; a successful idempotent replay returns the original values unchanged.
+
+### Session and quota semantics
+
+For `/api/evidence`, `session_id` is a caller correlation value only. The endpoint does not read conversation history, does not resolve follow-up pronouns from earlier turns, and does not persist a selectable clarification state. Always send a complete, standalone question. If a clarification is returned, submit a new complete question; `/api/evidence` does not accept `clarification_id` and `option_id`.
 
 A ready or in-scope insufficient-evidence result consumes one basic quota unit. Clarification and out-of-scope results do not consume quota. A clarification response must be shown to the caller or replaced by a new, complete question; the current evidence request contract does not accept a stored clarification selection.
+
+### POST idempotency
+
+`POST /api/evidence` and `POST /api/research/tasks` accept an optional `Idempotency-Key` header. The key must contain 1 to 128 visible ASCII characters with no whitespace. Its scope is the authenticated identity plus the exact endpoint; only its SHA-256 digest is stored in the application SQLite database.
+
+For 24 hours after completion:
+
+- the same key and the same validated request body replay the original HTTP status and original JSON, with `Idempotency-Replayed: true`;
+- replay does not invoke the model, consume or reserve quota again, create another task, or schedule a task again;
+- the same key with a different request body returns HTTP 409 and `detail.code=IDEMPOTENCY_KEY_REUSED`;
+- a retry while the first matching request is still running returns HTTP 409 and `detail.code=IDEMPOTENCY_REQUEST_IN_PROGRESS`, with `Retry-After: 2`;
+- an invalid key returns HTTP 400 and `detail.code=INVALID_IDEMPOTENCY_KEY`;
+- a system exception refunds any quota reservation and releases the unfinished idempotency claim so the caller can safely retry.
+
+After the 24-hour record expires, the key can start a new request. Omitting the header preserves the previous non-idempotent behavior. Semantically similar but byte-different questions are not assumed to be the same request; reuse the same validated body when retrying a timeout.
+
+### Schema 1.0 to 1.1 compatibility
+
+The route, legacy core request fields, four status values, lack of an `answer` field, and legacy `unit_id` behavior remain compatible. Schema 1.1 changes the literal `schema_version`, adds audit fields and governed filters, and now rejects unknown request fields that schema 1.0 silently ignored. Clients that send speculative fields, reject unknown response properties, or pin `schema_version="1.0"` must be upgraded before deployment. Recommended migration:
+
+1. Continue reading `unit_id`, but also persist `retrieval_unit_id` and `content_unit_ids`.
+2. Replace a `has_clause_level_evidence`-only gate with the full `ready + answerable + !manual_review_required` gate.
+3. Use `target_coverage` and `reason_codes` for machine decisions; keep `missing_evidence` only as display compatibility.
+4. Persist `knowledge_snapshot`, `request_id`, and `trace_id` with the downstream review record.
+5. Treat absent optional fields as an older/error/pre-retrieval response, but never accept a `ready` response without its required snapshot and auditable covered sources.
+6. Use only documented paired filters, inspect `applied_filters`, and treat HTTP 422/409 as a contract or scope error rather than retrying with a wider query.
+7. Generate and persist an `Idempotency-Key` before the first Evidence or research-create attempt; reuse it only with the same validated request body.
 
 ## POST /api/ask
 
@@ -163,6 +437,8 @@ Authorization: Bearer your-api-key
 }
 ```
 
+`/api/ask` accepts the same governed `AskFilters` object and strict unknown-field validation as Evidence. Explicit question/filter authority conflicts return the same HTTP 409 `AUTHORITY_SCOPE_CONFLICT`. Because `AskResponse` does not expose `applied_filters`, downstream automated reviewers that require a machine-auditable filter acknowledgement should use `/api/evidence`.
+
 ### Response
 
 ```json
@@ -170,19 +446,27 @@ Authorization: Bearer your-api-key
   "answer": "根据当前知识库检索结果，...",
   "session_id": "session-id",
   "request_id": "req_xxx",
+  "trace_id": "trace_xxx",
   "status": "answered",
   "mode": "basic",
   "quota_cost": 1,
   "sources": [
     {
+      "document_id": "stable-document-id",
+      "unit_id": "stable-retrieval-unit-id",
+      "retrieval_unit_id": "stable-retrieval-unit-id",
+      "content_unit_ids": ["stable-content-unit-id"],
       "title": "文件名称",
       "standard_no": "GB/T 17766-2020",
       "chapter": "章节或条款号",
+      "section_path": "章节路径",
       "page": 12,
       "quote": "相关原文片段",
       "score": 0.92,
       "source_type": "official_fulltext",
       "text_access": "pdf_text",
+      "validation_status": "approved_for_service",
+      "effective_status": "current",
       "url": "https://example.com/source"
     }
   ],
@@ -206,6 +490,15 @@ Authorization: Bearer your-api-key
     "has_clause_level_evidence": true,
     "notes": []
   },
+  "reason_codes": [],
+  "knowledge_snapshot": {
+    "evidence_runtime_id": "opaque-runtime-id",
+    "corpus_snapshot_id": "opaque-corpus-snapshot-id",
+    "evidence_contract_version": "1.1",
+    "runtime_manifest_sha256": "opaque-runtime-manifest-digest",
+    "runtime_import_closure_sha256": "opaque-import-closure-digest",
+    "private_reference_registry_sha256": "opaque-private-reference-registry-digest"
+  },
   "knowledge_gap_task": null,
   "confidence": "medium",
   "query_classification": {
@@ -227,7 +520,11 @@ Authorization: Bearer your-api-key
 }
 ```
 
-The basic endpoint atomically reserves one quota unit before processing. `answered`, `insufficient_evidence`, and `queued_for_enrichment` consume it. `out_of_scope` and `system_error` release the reservation without consumption. Browser sessions and every API Key owned by the same user share one account quota.
+The basic endpoint atomically reserves one quota unit before in-scope processing. `answered`, `insufficient_evidence`, and `queued_for_enrichment` consume it. `out_of_scope` and `clarification_required` stop before reservation; an unhandled system error releases an existing reservation. Browser sessions and every API Key owned by the same user share one account quota.
+
+`/api/ask` and `/api/evidence` use the same schema-1.1 `Source`, `reason_codes`, `knowledge_snapshot`, `request_id`, and `trace_id` semantics. `/api/ask` does not return `target_coverage`, `document_structure`, or normative-comparison fields; downstream agents that require a machine-readable evidence decision should call `/api/evidence`.
+
+For a registered account, `/api/ask` treats `session_id` as a conversation identifier and can use up to four recent user questions to contextualize a follow-up. It also persists structured clarification state. This behavior is intentionally different from `/api/evidence`, where `session_id` is correlation-only and every question must be standalone. A legacy service credential without an owning account does not receive account conversation history or account quota state.
 
 If the question has materially different professional interpretations, the service responds before quota reservation and KB retrieval:
 
@@ -292,7 +589,7 @@ The service persists the original question and previously resolved slots, so mul
 - `answered`: 已根据证据回答。
 - `insufficient_evidence`: 问题属于服务范围，但没有条款级证据。
 - `out_of_scope`: 问题不属于矿产资源标准规范相关服务范围。
-- `queued_for_enrichment`: 已返回证据不足，同时创建补库任务。
+- `queued_for_enrichment`: 旧版兼容枚举；Evidence 1.1公共读主链不再产生该状态或隐式创建补库任务。
 - `clarification_required`: 问题存在会改变检索范围或结论的歧义，等待用户确认；本次不扣次数。
 
 When `status=out_of_scope`, the service must not call KB retrieval, web supplement, OCR, multimodal parsing, or long LLM reasoning. It returns a fixed refusal message, does not create a knowledge-gap task, and does not consume the daily quota. Account/IP/API-Key rate limiting and audit logging still apply.
@@ -315,9 +612,9 @@ When `status=out_of_scope`, the service must not call KB retrieval, web suppleme
 - `ocr_text`
 - `unavailable`
 
-When `has_clause_level_evidence` is `false`, the answer must not present a normative conclusion as if it came from standard正文.
+When `has_clause_level_evidence` is `false`, the answer must not present a normative conclusion as if it came from standard正文. As in the Evidence contract, a `true` value only confirms the presence of at least one auditable clause-level source; it does not by itself prove that every required target is covered.
 
-When local KB evidence is insufficient, `/api/ask` may call the web supplement module:
+The Evidence 1.1 public Ask/Evidence read path does not call the web supplement module when local evidence is insufficient. A separately authorized knowledge-governance workflow may later:
 
 1. Use the LLM only to extract likely standard numbers/names for search.
 2. Verify candidates against official platforms such as `std.samr.gov.cn` and `nrsis.org.cn`.
@@ -325,22 +622,23 @@ When local KB evidence is insufficient, `/api/ask` may call the web supplement m
 4. Keep `has_clause_level_evidence=false` unless retrievable正文 evidence is available.
 5. If OCR or page parsing is triggered, store the result as a candidate record first; do not add it to the service-visible KB scope until admin approval.
 
-MVP default: synchronous web supplement is disabled unless `ENABLE_SYNC_WEB_SUPPLEMENT=true`. The default insufficient-evidence path should return quickly and create a knowledge-gap task.
+MVP public-read behavior is non-mutating. `ENABLE_SYNC_WEB_SUPPLEMENT` is retained as a legacy configuration field but does not authorize `/api/ask` or `/api/evidence` to perform synchronous web search, candidate writes, OCR, or task creation. A verified `snapshot_document_absent` or `snapshot_clause_absent` returns `recommended_action.code=supplement_snapshot`; retrieval miss, target-mapping failure, structure anomaly, governance block, service outage, and decision-integrity error receive their own action lanes.
 
-If the question is in scope but no clause-level evidence is available, the response may include:
+For compatibility, the response schema still contains `knowledge_gap_task`, but public Ask/Evidence requests return:
 
 ```json
 {
-  "knowledge_gap_task": {
-    "task_id": "kgap_20260709_0001",
-    "status": "queued",
-    "type": "knowledge_gap",
-    "message": "已记录为知识库缺口任务，后台将低优先级补充官方来源和 OCR 候选。"
+  "knowledge_gap_task": null,
+  "reason_codes": ["snapshot_document_absent"],
+  "recommended_action": {
+    "code": "supplement_snapshot",
+    "method": "knowledge_governance",
+    "blocking": true
   }
 }
 ```
 
-Knowledge-gap tasks are only created for in-scope questions. Out-of-scope questions must not be collected as demand signals.
+Persistent knowledge-gap tasks or candidate records may be created only through a separately defined, authenticated governance workflow with its own idempotency rules. They are never a side effect of a public read request. Out-of-scope questions and non-ingestion failures must not be collected as ordinary document-demand signals.
 
 ## Deep Research Tasks
 
@@ -348,8 +646,13 @@ Comprehensive research is a persistent asynchronous workflow for cross-document 
 
 ### Create
 
-```json
+```text
 POST /api/research/tasks
+Idempotency-Key: client-generated-visible-ascii-key
+Content-Type: application/json
+```
+
+```json
 {
   "question": "不同矿种规范对矿体无限外推所依据的间距有哪些代表性差异？",
   "session_id": "optional-conversation-id",
@@ -357,7 +660,9 @@ POST /api/research/tasks
 }
 ```
 
-A new task reserves three quota units. When `source_request_id` identifies the same user's same basic question in the same conversation and that basic request consumed one unit, the server reserves only two additional units. Clients cannot grant this adjustment themselves.
+A new task reserves three quota units. When `source_request_id` identifies the same user's same basic question in the same conversation and that basic request consumed one unit, the server reserves only two additional units. Clients cannot grant this adjustment themselves. The request also accepts the governed `filters` contract described for Evidence and rejects unknown fields with HTTP 422.
+
+The optional `Idempotency-Key` uses the common 24-hour contract above. Replaying a completed create request returns the original HTTP 202 task response and does not reserve quota, create a second task, or schedule the task again. A clarification response is stored and replayed with its original HTTP 200 status.
 
 HTTP 202 response:
 

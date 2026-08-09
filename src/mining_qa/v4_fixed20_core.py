@@ -166,14 +166,20 @@ def eligible(row: Mapping[str, Any]) -> bool:
     return bool(row.get("search_eligible") and row.get("citation_eligible"))
 
 
-def read_rows(path: Path) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+def read_rows(
+    path: Path,
+    *,
+    expected_row_count: int = 24_168,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     rows = [
         json.loads(line)
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     by_id = {row["retrieval_unit_id"]: row for row in rows}
-    if len(rows) != 24168 or len(by_id) != len(rows):
+    if expected_row_count <= 0:
+        raise RuntimeError("retrieval population manifest count is invalid")
+    if len(rows) != expected_row_count or len(by_id) != len(rows):
         raise RuntimeError("T068 retrieval population changed")
     return rows, by_id
 

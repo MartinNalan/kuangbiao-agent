@@ -178,7 +178,7 @@ def query_terms(query: str, explicit_terms: Iterable[str] = ()) -> dict[str, flo
     for phrase in QUERY_STOP_PHRASES:
         reduced = reduced.replace(phrase, " ")
     chunks = re.findall(
-        r"[\u4e00-\u9fff]+|[a-z]+(?:[/.-][a-z0-9]+)*|\d+(?:\.\d+)?",
+        r"[\u4e00-\u9fff]+|[a-z]+(?:[/.-][a-z0-9]+)*|\d+(?:\.\d+)*",
         reduced,
     )
     for chunk in chunks:

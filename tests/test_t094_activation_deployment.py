@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -13,7 +14,7 @@ DEPLOY_README = ROOT / "deploy" / "README.md"
 PYTHON_COMPAT = ROOT / "src" / "sitecustomize.py"
 
 
-class T094ActivationDeploymentTests(unittest.TestCase):
+class VersionedV4ActivationDeploymentTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
@@ -39,24 +40,31 @@ class T094ActivationDeploymentTests(unittest.TestCase):
             except SyntaxError as exc:
                 self.fail(f"embedded Python #{position} is invalid: {exc}")
 
-    def test_runtime_and_decision_are_pinned_as_one_pair(self) -> None:
-        self.assertIn(
-            'V4_MANIFEST_REL="data/knowledge_base_v4/runtime_private/'
-            'hybrid_fixed20_t094_v1/runtime_manifest.json"',
-            self.script,
+    def test_profiles_pin_each_runtime_and_the_shared_decision(self) -> None:
+        expected_pairs = (
+            (
+                'hybrid_fixed20_t094_v1/runtime_manifest.json"',
+                'EXPECTED_RUNTIME_ID="v4-hybrid-fixed20-p1fix-t094-v1"',
+                "EXPECTED_RETRIEVAL_LEAF_COUNT=23250",
+            ),
+            (
+                'hybrid_fixed20_t096_v1/runtime_manifest.json"',
+                'EXPECTED_RUNTIME_ID="v4-hybrid-fixed20-structure-t096-v1"',
+                "EXPECTED_RETRIEVAL_LEAF_COUNT=23256",
+            ),
         )
-        self.assertIn(
-            'EXPECTED_RUNTIME_ID="v4-hybrid-fixed20-p1fix-t094-v1"',
-            self.script,
-        )
+        for manifest, runtime_id, leaf_count in expected_pairs:
+            self.assertIn(manifest, self.script)
+            self.assertIn(runtime_id, self.script)
+            self.assertIn(leaf_count, self.script)
         self.assertIn('EXPECTED_DECISION_VERSION="t092"', self.script)
         self.assertIn(
             'TECHNICAL_SUFFICIENCY_DECISION_VERSION="${expected_decision_version}"',
             self.script,
         )
 
-    def test_private_asset_allowlist_is_seven_t092_assets_plus_t094_manifest(self) -> None:
-        required = (
+    def test_profile_asset_allowlists_are_explicit(self) -> None:
+        t094_required = (
             "data/knowledge_base_v4/db/corpus.sqlite",
             "retrieval_preprocessing_t088_v1/retrieval_units_v1.jsonl",
             "runtime_private/hybrid_fixed20_t088_v1/fts.sqlite",
@@ -66,7 +74,18 @@ class T094ActivationDeploymentTests(unittest.TestCase):
             "embedding_artifacts_private/qwen37_text_embedding_1024_t088_v1/row_mapping.jsonl",
             "schemas/v4_governed_concept_families_v1.json",
         )
-        for path in required:
+        t096_required = (
+            "snapshots_private/t095_structure_v1/corpus.sqlite",
+            "retrieval_preprocessing_t095_v1/retrieval_units_v1.jsonl",
+            "runtime_private/hybrid_fixed20_t095_v1/fts.sqlite",
+            "runtime_private/hybrid_fixed20_t096_v1/runtime_manifest.json",
+            "runtime_private/hybrid_fixed20_t096_v1/private_reference_registry.json",
+            "qwen37_text_embedding_1024_t095_v1/document_embeddings.npy",
+            "qwen37_text_embedding_1024_t095_v1/row_mapping.jsonl",
+            "snapshots_private/t095_structure_v1/structure_nodes.jsonl",
+            "snapshots_private/t095_structure_v1/migration_manifest.json",
+        )
+        for path in (*t094_required, *t096_required):
             self.assertIn(path, self.script)
         self.assertNotIn("qwen37_text_embedding_1024_t027_v1", self.script)
 
@@ -88,16 +107,17 @@ class T094ActivationDeploymentTests(unittest.TestCase):
         self.assertGreaterEqual(self.script.count('closure.get("file_count") != len(files)'), 2)
         self.assertGreaterEqual(self.script.count('closure.get("bundle_sha256")'), 2)
         self.assertGreaterEqual(self.script.count('closure_body.pop("closure_sha256", None)'), 2)
-        self.assertGreaterEqual(
-            self.script.count("validate_t094_runtime_import_closure(closure, root)"),
-            2,
-        )
+        for validator in (
+            "validate_t094_runtime_import_closure(closure, root)",
+            "validate_t096_runtime_import_closure(closure, root)",
+        ):
+            self.assertGreaterEqual(self.script.count(validator), 2)
         self.assertIn(
             '["git", "ls-files", "--error-unmatch", "--", relative]',
             self.script,
         )
-        self.assertIn("Local T094 closure hash mismatch", self.script)
-        self.assertIn("Remote T094 closure hash mismatch", self.script)
+        self.assertIn("Local {runtime_profile} closure hash mismatch", self.script)
+        self.assertIn("Remote {runtime_profile} closure hash mismatch", self.script)
 
     def test_import_closure_excludes_scripts_and_historical_stores(self) -> None:
         self.assertGreaterEqual(
@@ -130,10 +150,102 @@ class T094ActivationDeploymentTests(unittest.TestCase):
         self.assertNotIn("systemctl restart deeptutor-cloud.service", self.script)
         self.assertNotIn("systemctl stop deeptutor-cloud.service", self.script)
 
-    def test_example_configuration_selects_the_same_pair(self) -> None:
+    def test_preflight_and_deploy_require_an_explicit_profile(self) -> None:
+        environment = dict(os.environ)
+        environment["CLOUD_CONFIG"] = "/definitely/missing/geowiki-cloud-config"
+        for arguments in (("preflight",), ("deploy",)):
+            result = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), *arguments],
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("preflight t094|t096", result.stderr)
+            self.assertNotIn("Missing cloud configuration", result.stderr)
+
+    def test_unconfirmed_t096_stops_before_cloud_configuration(self) -> None:
+        environment = dict(os.environ)
+        environment["CLOUD_CONFIG"] = "/definitely/missing/geowiki-cloud-config"
+        result = subprocess.run(
+            ["bash", str(DEPLOY_SCRIPT), "deploy", "t096"],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("explicit production-cutover confirmation", result.stderr)
+        self.assertNotIn("Missing cloud configuration", result.stderr)
+
+    def test_t096_external_approval_gate_precedes_credentials_and_network(self) -> None:
+        authorization_gate = self.script.index(
+            'if mode == "deploy" and runtime_profile == "t096":'
+        )
+        cloud_load = self.script.index(
+            "# Credentials and network state are needed only after"
+        )
+        self.assertLess(authorization_gate, cloud_load)
+        gated_source = self.script[authorization_gate:cloud_load]
+        self.assertIn("validate_t096_deployment_approval", gated_source)
+        self.assertIn("runtime_manifest_path=manifest_path", gated_source)
+        self.assertIn("T096 deployment approval must not be Git-tracked", gated_source)
+        self.assertNotIn("Manifest does not authorize production deployment", self.script)
+
+    def test_t096_confirmation_without_approval_file_stops_before_cloud(self) -> None:
+        environment = dict(os.environ)
+        environment["CLOUD_CONFIG"] = "/definitely/missing/geowiki-cloud-config"
+        result = subprocess.run(
+            [
+                "bash",
+                str(DEPLOY_SCRIPT),
+                "deploy",
+                "t096",
+                "--confirm-t096-production-cutover",
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("runtime-hash-bound deployment approval", result.stderr)
+        self.assertNotIn("Missing cloud configuration", result.stderr)
+
+    def test_preflight_exits_before_cloud_configuration_is_loaded(self) -> None:
+        preflight_exit = self.script.index('echo "deployment_preflight=passed"')
+        cloud_load = self.script.index(
+            "# Credentials and network state are needed only after"
+        )
+        self.assertLess(preflight_exit, cloud_load)
+
+    def test_deploy_requires_a_clean_git_tracked_production_scope(self) -> None:
+        preflight_exit = self.script.index('echo "deployment_preflight=passed"')
+        clean_gate = self.script.index("DEPLOY_TRACKED_SCOPE=(", preflight_exit)
+        cloud_load = self.script.index("load_cloud_config", clean_gate)
+
+        self.assertIn(
+            'git -C "${PROJECT_ROOT}" diff --quiet -- "${DEPLOY_TRACKED_SCOPE[@]}"',
+            self.script,
+        )
+        self.assertIn(
+            'git -C "${PROJECT_ROOT}" diff --cached --quiet -- "${DEPLOY_TRACKED_SCOPE[@]}"',
+            self.script,
+        )
+        self.assertIn(
+            "Deployment requires a clean Git-tracked production scope.",
+            self.script,
+        )
+        self.assertLess(clean_gate, cloud_load)
+
+    def test_example_configuration_selects_local_t096_candidate_pair(self) -> None:
         self.assertIn(
             "V4_RUNTIME_MANIFEST=data/knowledge_base_v4/runtime_private/"
-            "hybrid_fixed20_t094_v1/runtime_manifest.json",
+            "hybrid_fixed20_t096_v1/runtime_manifest.json",
             self.env_example,
         )
         self.assertIn("TECHNICAL_SUFFICIENCY_DECISION_VERSION=t092", self.env_example)
@@ -142,16 +254,22 @@ class T094ActivationDeploymentTests(unittest.TestCase):
         self.assertTrue(PYTHON_COMPAT.is_file())
         self.assertIn("enum.StrEnum = StrEnum", PYTHON_COMPAT.read_text(encoding="utf-8"))
 
-    def test_public_deployment_documentation_describes_t094_boundary(self) -> None:
+    def test_public_deployment_documentation_describes_both_profiles_and_gates(self) -> None:
         for marker in (
             "v4-hybrid-fixed20-p1fix-t094-v1",
-            "seven accepted T092",
-            "private retrieval assets byte-for-byte",
+            "v4-hybrid-fixed20-structure-t096-v1",
+            "preflight t094",
+            "preflight t096",
+            "deploy t094",
+            "deploy t096 --confirm-t096-production-cutover",
+            "--approval-file",
+            "does not read\n`.cloud.env`",
             "TECHNICAL_SUFFICIENCY_DECISION_VERSION=t092",
             "runtime_sources.python_import_closure",
             "zero `scripts/` files",
-            "must not reach the",
             "T090 or T092 Store",
+            "runtime_manifest_sha256",
+            "external approval",
         ):
             self.assertIn(marker, self.deploy_readme)
 

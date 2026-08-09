@@ -43,7 +43,11 @@ class EvidenceFact(BaseModel):
 
 
 class EvidenceTargetSelection(BaseModel):
-    target: str = Field(min_length=1, max_length=160)
+    target_id: str = Field(default="", max_length=80)
+    # Kept for schema-1.0 model-output compatibility. New prompts and all
+    # internal binding use target_id; a label is accepted only when it maps
+    # unambiguously to one active target.
+    target: str = Field(default="", max_length=160)
     indices: list[int] = Field(default_factory=list, max_length=8)
 
 
@@ -76,6 +80,8 @@ class RerankResult:
     error: str | None = None
     target_coverage: dict[str, tuple[int, ...]] = field(default_factory=dict)
     missing_targets: tuple[str, ...] = ()
+    target_id_coverage: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    missing_target_ids: tuple[str, ...] = ()
 
 
 class EvidenceReranker:
@@ -151,7 +157,7 @@ class EvidenceReranker:
                     "只有原文明确说明包含、以前一研究为基础或不能替代时，才能判断满足或不能满足。"
                     "当检索计划包含多个证据目标时，必须分别保留能覆盖各目标的直接条款；"
                     "不能因某一条款排名较高就丢弃另一法律关系所必需的政策、法规或办事依据。"
-                    "target_evidence_indices 中必须逐项返回 evidence_targets 的原样 target；"
+                    "target_evidence_indices 必须逐项返回 evidence_targets 中的 target_id；"
                     "每个 required=true 的目标至少对应一个直接条款。一个条款可覆盖多个目标，"
                     "但不得把只包含相同名词、没有表达目标关系的条款标为覆盖。"
                     "模型常识不能作为证据；所有结论必须能由候选原文直接推出。"
@@ -172,7 +178,7 @@ class EvidenceReranker:
                             "selected_indices": [1],
                             "direct_evidence_indices": [1],
                             "target_evidence_indices": [
-                                {"target": "证据目标", "indices": [1]}
+                                {"target_id": "target-01-...", "indices": [1]}
                             ],
                             "sufficient": False,
                             "missing_evidence_groups": ["缺失的关系或条件"],
@@ -199,12 +205,12 @@ class EvidenceReranker:
 
         selected_indices = self._valid_indices(decision.selected_indices, len(candidates))
         direct_indices = self._valid_indices(decision.direct_evidence_indices, len(candidates))
-        raw_target_coverage = self._target_coverage(
+        target_id_coverage = self._target_coverage(
             decision.target_evidence_indices,
             active_targets,
             len(candidates),
         )
-        for indices in raw_target_coverage.values():
+        for indices in target_id_coverage.values():
             direct_indices = self._valid_indices([*direct_indices, *indices], len(candidates))
         if plan.intent in STRUCTURAL_GUARD_INTENTS:
             structurally_direct = {
@@ -229,23 +235,38 @@ class EvidenceReranker:
             selected_indices = self._valid_indices(selected_indices, len(candidates))
             selected_indices = [index for index in selected_indices if index in direct_indices] or direct_indices
 
-        target_coverage = {
-            target: tuple(index for index in indices if index in direct_indices)
-            for target, indices in raw_target_coverage.items()
+        target_id_coverage = {
+            target_id: tuple(index for index in indices if index in direct_indices)
+            for target_id, indices in target_id_coverage.items()
         }
-        required_targets = [
-            str(target["target"])
+        required_target_ids = [
+            str(target["target_id"])
             for target in active_targets
             if bool(target.get("required", True))
         ]
-        # For a simple lookup, selected direct evidence covers the implicit
-        # primary target even when older model responses omit the new field.
-        if len(required_targets) == 1 and not target_coverage and direct_indices:
-            target_coverage[required_targets[0]] = tuple(direct_indices)
+        # ``direct_evidence_indices`` says that a candidate may be cited.  It
+        # does not prove which semantic target the candidate supports.  A
+        # model response that omits ``target_evidence_indices`` therefore
+        # remains unmapped even for a single target; silently filling that
+        # field would recreate the legacy "any Source is enough" backdoor.
+        missing_target_ids = tuple(
+            target_id
+            for target_id in required_target_ids
+            if not target_id_coverage.get(target_id)
+        )
+        label_by_id = {
+            str(target["target_id"]): str(target["target"])
+            for target in active_targets
+        }
+        target_coverage = {
+            label_by_id[target_id]: indices
+            for target_id, indices in target_id_coverage.items()
+            if target_id in label_by_id
+        }
         missing_targets = tuple(
-            target
-            for target in required_targets
-            if not target_coverage.get(target)
+            label_by_id[target_id]
+            for target_id in missing_target_ids
+            if target_id in label_by_id
         )
 
         selected_hits = tuple(candidates[index - 1] for index in selected_indices)
@@ -285,6 +306,8 @@ class EvidenceReranker:
             confidence=decision.confidence,
             target_coverage=target_coverage,
             missing_targets=missing_targets,
+            target_id_coverage=target_id_coverage,
+            missing_target_ids=missing_target_ids,
         )
 
     def _deterministic_result(
@@ -318,19 +341,42 @@ class EvidenceReranker:
             if len(selected) >= 4:
                 break
         distinct_documents = {str(hit.get("document_id") or "") for hit in selected}
-        target_coverage: dict[str, tuple[int, ...]] = {}
-        required_targets = [
-            str(target["target"])
+        target_id_coverage: dict[str, tuple[int, ...]] = {}
+        required_target_ids = [
+            str(target["target_id"])
             for target in evidence_targets
             if bool(target.get("required", True))
         ]
-        # A deterministic fallback cannot safely infer which of several
-        # independent relations a hit proves. It may cover a single target,
-        # but leaves multi-target questions for the model or a second search.
-        if len(required_targets) == 1 and selected:
-            target_coverage[required_targets[0]] = tuple(range(1, len(selected) + 1))
+        # A deterministic fallback may bind a single target only when the
+        # QueryPlan itself declares non-empty evidence groups and the selected
+        # hits satisfy every group.  With no such relation predicate, hits are
+        # candidates rather than direct support and must remain unmapped.
+        if (
+            len(required_target_ids) == 1
+            and selected
+            and bool(plan.required_evidence_groups)
+        ):
+            target_id_coverage[required_target_ids[0]] = tuple(
+                range(1, len(selected) + 1)
+            )
+        missing_target_ids = tuple(
+            target_id
+            for target_id in required_target_ids
+            if not target_id_coverage.get(target_id)
+        )
+        label_by_id = {
+            str(target["target_id"]): str(target["target"])
+            for target in evidence_targets
+        }
+        target_coverage = {
+            label_by_id[target_id]: indices
+            for target_id, indices in target_id_coverage.items()
+            if target_id in label_by_id
+        }
         missing_targets = tuple(
-            target for target in required_targets if not target_coverage.get(target)
+            label_by_id[target_id]
+            for target_id in missing_target_ids
+            if target_id in label_by_id
         )
         sufficient = bool(selected) and not missing_targets and (
             not comparison or len(distinct_documents) >= 2
@@ -340,10 +386,14 @@ class EvidenceReranker:
             sufficient=sufficient,
             used=False,
             elapsed_ms=(perf_counter() - started) * 1000,
-            direct_evidence_count=len(selected),
+            direct_evidence_count=(
+                len(selected) if plan.required_evidence_groups else 0
+            ),
             refined_query=self._fallback_refined_query(plan) if not sufficient else "",
             target_coverage=target_coverage,
             missing_targets=missing_targets,
+            target_id_coverage=target_id_coverage,
+            missing_target_ids=missing_target_ids,
         )
 
     @staticmethod
@@ -353,16 +403,20 @@ class EvidenceReranker:
     ) -> tuple[dict[str, Any], ...]:
         targets: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for item in evidence_targets:
+        for ordinal, item in enumerate(evidence_targets, 1):
             if not isinstance(item, dict):
                 continue
             target = str(item.get("target") or "").strip()[:160]
             query = str(item.get("query") or "").strip()[:500]
-            if not target or not query or target in seen:
+            target_id = str(
+                item.get("target_id") or f"target-{ordinal:02d}-legacy"
+            ).strip()[:80]
+            if not target or not query or target_id in seen:
                 continue
-            seen.add(target)
+            seen.add(target_id)
             targets.append(
                 {
+                    "target_id": target_id,
                     "target": target,
                     "query": query,
                     "document_types": list(item.get("document_types") or ()),
@@ -374,6 +428,7 @@ class EvidenceReranker:
             return tuple(targets)
         return (
             {
+                "target_id": "target-01-core",
                 "target": "核心结论",
                 "query": plan.retrieval_query or plan.normalized_query,
                 "document_types": list(plan.document_types),
@@ -388,15 +443,27 @@ class EvidenceReranker:
         targets: tuple[dict[str, Any], ...],
         candidate_count: int,
     ) -> dict[str, tuple[int, ...]]:
-        allowed = {str(target["target"]) for target in targets}
+        allowed = {str(target["target_id"]) for target in targets}
+        ids_by_label: dict[str, list[str]] = {}
+        for target in targets:
+            ids_by_label.setdefault(str(target["target"]), []).append(
+                str(target["target_id"])
+            )
         coverage: dict[str, tuple[int, ...]] = {}
         for selection in selections:
-            target = str(selection.target).strip()
-            if target not in allowed or target in coverage:
+            target_id = str(selection.target_id).strip()
+            if not target_id and selection.target:
+                # Schema-1.0 model output used the mutable Chinese display
+                # label.  Keep that compatibility only when the label maps to
+                # exactly one active target; duplicate labels must fail closed
+                # rather than being rebound to whichever target appeared last.
+                label_ids = ids_by_label.get(str(selection.target).strip(), [])
+                target_id = label_ids[0] if len(label_ids) == 1 else ""
+            if target_id not in allowed or target_id in coverage:
                 continue
             indices = tuple(EvidenceReranker._valid_indices(selection.indices, candidate_count))
             if indices:
-                coverage[target] = indices
+                coverage[target_id] = indices
         return coverage
 
     @staticmethod
@@ -459,4 +526,6 @@ class EvidenceReranker:
             error=error,
             target_coverage=fallback.target_coverage,
             missing_targets=fallback.missing_targets,
+            target_id_coverage=fallback.target_id_coverage,
+            missing_target_ids=fallback.missing_target_ids,
         )

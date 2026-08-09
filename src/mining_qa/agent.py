@@ -2,22 +2,39 @@ import asyncio
 import json
 import math
 import re
+import unicodedata
 from dataclasses import replace
 from time import perf_counter
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from .authority_anchor import (
+    AUTHORITY_ANCHOR_STRICT,
     AuthorityAnchor,
     AuthorityCatalogDecision,
+    authority_anchor_from_filters,
     classify_authority_anchor,
     evaluate_authority_catalog,
     filter_sources_to_anchor,
+    merge_authority_scopes,
     strict_sources_satisfy_anchor,
 )
 from .config import Settings
 from .domain_gate import DomainGate
 from .engineering_distance import render_engineering_distance_answer
 from .evidence_reranker import EvidenceReranker, RerankResult
+from .evidence_contract import (
+    assess_target_coverage,
+    build_evidence_relations,
+    classify_uncovered_target_fate,
+    governed_conflict_relation_payloads,
+    normalize_clause_no,
+    norm_comparison_signal,
+    source_has_determinate_status_metadata,
+    source_is_auditable_direct,
+    source_is_auditable_status_metadata,
+)
 from .evidence_text import (
     contains_evidence_anchor_group,
     extract_evidence_by_anchor_sequences,
@@ -31,9 +48,11 @@ from .knowledge_client import (
     KnowledgeClient,
     build_t092_decision_envelope,
 )
+from .mnr_policy_allowlist import normalize_document_number
 from .llm_client import LLMClient
 from .llm_observability import llm_call_context
 from .prompt_registry import prompt_text
+from .query_classification import explicit_document_titles, normalize_document_title
 from .query_understanding import (
     PROJECTION_REFERENCE_STANDARD_NUMBERS,
     QueryPlan,
@@ -45,13 +64,20 @@ from .query_understanding import (
     normalize_user_query,
     understand_query,
 )
-from .retrieval_planner import QueryVariant, RetrievalPlanner
+from .retrieval_planner import EvidenceReference, QueryVariant, RetrievalPlanner
 from .retrieval_trace import RetrievalTraceLogger
 from .schemas import (
     AskRequest,
     AskResponse,
+    DocumentStructureResult,
+    EvidenceAppliedFilters,
     EvidenceBundleResponse,
+    EvidenceRelation,
+    AuthorityReferenceFilter,
+    KnowledgeSnapshot,
     Limitations,
+    NormComparisonStatus,
+    RecommendedAction,
     RetrievalStats,
     Source,
 )
@@ -90,10 +116,14 @@ from .web_supplement import WebSupplement
 ANSWER_CACHE_ENABLED = False
 ANSWER_CACHE: dict[str, AskResponse] = {}
 _TECHNICAL_DECISION_UNSET = object()
+KNOWLEDGE_SNAPSHOT_INTEGRITY_PREFIX = "knowledge_snapshot_integrity:"
+KNOWLEDGE_SERVICE_UNAVAILABLE_PREFIX = "knowledge_service_unavailable:"
 T092_DECISION_COMPATIBLE_RUNTIME_IDS = frozenset(
     {
         "v4-hybrid-fixed20-p1fix-t092-v2",
         "v4-hybrid-fixed20-p1fix-t094-v1",
+        "v4-hybrid-fixed20-structure-t095-v1",
+        "v4-hybrid-fixed20-structure-t096-v1",
     }
 )
 CACHEABLE_COMPARISON_TERMS = ("不一致", "差异", "不同", "比较", "列举", "哪些标准", "哪些规范")
@@ -125,6 +155,7 @@ DETERMINISTIC_FAST_INTENTS = {
     "technical_requirement_sufficiency",
     "technical_stage_requirement",
     "reserve_estimation_basis",
+    "document_structure_lookup",
 }
 SYSTEM_PROMPT = """你是矿产资源标准知识问答 agent。
 
@@ -208,6 +239,7 @@ class MiningQAAgent:
     ) -> AskResponse | EvidenceBundleResponse:
         started = perf_counter()
         trace_id = "trace_" + uuid4().hex
+        request_id = request.request_id or "req_" + uuid4().hex
         session_id = request.session_id or str(uuid4())
         question = request.retrieval_question
         t092_decision_enabled = (
@@ -245,6 +277,14 @@ class MiningQAAgent:
         if not evidence_only and ANSWER_CACHE_ENABLED and cache_key in ANSWER_CACHE:
             cached = ANSWER_CACHE[cache_key].model_copy(deep=True)
             cached.session_id = session_id
+            self._write_trace(
+                trace_id,
+                question,
+                request.query_plan,
+                cached,
+                {"cache": {"hit": True}},
+                request_id=request_id,
+            )
             return cached
 
         domain_decision = self.domain_gate.check(question)
@@ -264,16 +304,25 @@ class MiningQAAgent:
             output = (
                 self._evidence_bundle_from_response(
                     response,
+                    request_id=request_id,
+                    trace_id=trace_id,
                     original_question=request.question,
                     retrieval_question=question,
                 )
                 if evidence_only
                 else response
             )
-            self._write_trace(trace_id, question, None, output, {})
+            self._write_trace(
+                trace_id, question, None, output, {}, request_id=request_id
+            )
             return output
 
-        filters = request.filters.model_dump(exclude_none=True)
+        public_filters = request.filters.model_dump(exclude_none=True)
+        filters = {
+            key: value
+            for key, value in public_filters.items()
+            if key in {"domain", "document_types"} and value
+        }
         base_plan = request.query_plan or understand_query(question)
         if (
             base_plan.classification
@@ -294,19 +343,72 @@ class MiningQAAgent:
             output = (
                 self._evidence_bundle_from_response(
                     response,
+                    request_id=request_id,
+                    trace_id=trace_id,
                     original_question=request.question,
                     retrieval_question=question,
                 )
                 if evidence_only
                 else response
             )
-            self._write_trace(trace_id, question, base_plan, output, {})
+            self._write_trace(
+                trace_id, question, base_plan, output, {}, request_id=request_id
+            )
             return output
 
-        authority_anchor = classify_authority_anchor(
+        question_authority_anchor = classify_authority_anchor(
             question,
             base_plan.standard_numbers,
             scope_origin=base_plan.scope_origin,
+        )
+        filter_authority_anchor = authority_anchor_from_filters(public_filters)
+        authority_anchor = merge_authority_scopes(
+            question_authority_anchor,
+            filter_authority_anchor,
+        )
+        if (
+            base_plan.intent == "document_structure_lookup"
+            and authority_anchor.scope_origin == "user"
+            and authority_anchor.standard_numbers
+        ):
+            # Asking for the structure of a named document is itself a hard
+            # document-identity request even when the user names only an
+            # appendix (for example “附录C”) and no numbered leaf.  Verify the
+            # document in the immutable catalog before consulting structure
+            # assets; otherwise a nonexistent standard is misdiagnosed as a
+            # damaged structure snapshot.  Numeric endpoints such as C.1 and
+            # C.15 describe one structure range, not two body-clause targets.
+            # The deterministic structure contract validates that range, so
+            # keep the hard document identity but remove body authority refs
+            # that would clip the subtree to its endpoints.
+            authority_anchor = replace(
+                authority_anchor,
+                mode=AUTHORITY_ANCHOR_STRICT,
+                clause_refs=(),
+                authority_refs=(),
+            )
+        applied_filters = EvidenceAppliedFilters(
+            domain=public_filters.get("domain"),
+            document_types=list(public_filters.get("document_types") or []),
+            standard_numbers=list(authority_anchor.standard_numbers),
+            authority_refs=[
+                AuthorityReferenceFilter(
+                    standard_no=reference.standard_no,
+                    clause_no=reference.clause_no,
+                )
+                for reference in authority_anchor.authority_refs
+            ],
+            clause_ranges=list(request.filters.clause_ranges),
+            scope_origin=(
+                "merged"
+                if authority_anchor.scope_origin == "merged"
+                else "request_filter"
+                if filter_authority_anchor is not None
+                else "question"
+                if authority_anchor.is_strict
+                else "none"
+            ),
+            exact_authority_scope=bool(authority_anchor.authority_refs),
         )
         authority_decision = await self._authority_anchor_preflight(authority_anchor)
         if authority_anchor.is_strict and not authority_decision.proceed:
@@ -320,8 +422,11 @@ class MiningQAAgent:
             output = (
                 self._evidence_bundle_from_response(
                     response,
+                    request_id=request_id,
+                    trace_id=trace_id,
                     original_question=request.question,
                     retrieval_question=question,
+                    applied_filters=applied_filters,
                 )
                 if evidence_only
                 else response
@@ -332,14 +437,31 @@ class MiningQAAgent:
                 base_plan,
                 output,
                 {"authority_anchor": authority_decision.to_payload()},
+                request_id=request_id,
             )
             return output
         if authority_decision.filter_standard_numbers:
             filters = dict(filters)
             if len(authority_decision.filter_standard_numbers) == 1:
-                filters["standard_no"] = authority_decision.filter_standard_numbers[0]
+                scoped_standard = authority_decision.filter_standard_numbers[0]
+                filters["standard_no"] = scoped_standard
+                if authority_anchor.clause_refs:
+                    filters["authority_refs"] = [
+                        {
+                            "standard_no": scoped_standard,
+                            "clause_no": clause_ref,
+                        }
+                        for clause_ref in authority_anchor.clause_refs
+                    ]
+                    if len(authority_anchor.clause_refs) == 1:
+                        filters["clause_no"] = authority_anchor.clause_refs[0]
             else:
                 filters["standard_no"] = list(authority_decision.filter_standard_numbers)
+            if authority_anchor.authority_refs:
+                filters["authority_refs"] = [
+                    reference.to_payload()
+                    for reference in authority_anchor.authority_refs
+                ]
 
         planner_result = (
             request.prepared_planner_result
@@ -347,7 +469,235 @@ class MiningQAAgent:
             else await self.planner.plan(question, base_plan)
         )
         plan = planner_result.plan
+        if planner_result.error == RetrievalPlanner.PRIVATE_REFERENCE_ERROR:
+            # Some unnumbered official materials can only be addressed through
+            # a private, snapshot-bound alias registry.  If that binding is
+            # missing or tampered with, do not fall back to a title/semantic
+            # search: the same words could silently select a different guide
+            # or interpretation.  This is a controlled evidence-integrity
+            # stop before any Knowledge search, not a corpus gap.
+            reason_codes = ["decision_integrity_error"]
+            notes = [
+                "本次问题所需的私有证据定位无法与当前知识快照完成一致性核验，已在检索前停止。"
+            ]
+            recommended_action = self._recommended_action(
+                reason_codes=reason_codes,
+                plan=plan,
+                manual_review_required=False,
+                document_structure=None,
+            )
+            response = AskResponse(
+                answer=self._insufficient_answer(
+                    request.question,
+                    notes,
+                    reason_codes=reason_codes,
+                    recommended_action=recommended_action,
+                ),
+                session_id=session_id,
+                status="insufficient_evidence",
+                sources=[],
+                retrieval=RetrievalStats(retrieval_rounds=0, query_count=0),
+                limitations=Limitations(
+                    has_clause_level_evidence=False,
+                    notes=notes,
+                ),
+                confidence="low",
+                query_classification=(
+                    plan.classification.to_payload()
+                    if plan.classification
+                    else None
+                ),
+                reason_codes=reason_codes,
+                recommended_action=recommended_action,
+            )
+            response.retrieval.total_ms = round(
+                (perf_counter() - started) * 1000,
+                3,
+            )
+            output = (
+                self._evidence_bundle_from_response(
+                    response,
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    original_question=request.question,
+                    retrieval_question=question,
+                    evidence_targets=[],
+                    missing_evidence=[],
+                    applied_filters=applied_filters,
+                    recommended_action=recommended_action,
+                )
+                if evidence_only
+                else response
+            )
+            self._write_trace(
+                trace_id,
+                question,
+                plan,
+                output,
+                self._trace_details(
+                    planner_result,
+                    [],
+                    None,
+                    {"used": False, "reason": "private_reference_integrity"},
+                    authority_decision,
+                    [],
+                ),
+                request_id=request_id,
+            )
+            return output
         evidence_targets = planner_result.evidence_targets
+        decision_evidence_refs = tuple(
+            EvidenceReference(
+                standard_no=str(reference[0]),
+                clause_no=str(reference[1]),
+            )
+            for reference in (
+                getattr(technical_sufficiency_decision, "evidence_refs", ())
+                if technical_sufficiency_decision is not None
+                else ()
+            )
+            if isinstance(reference, (list, tuple))
+            and len(reference) == 2
+            and str(reference[0]).strip()
+            and str(reference[1]).strip()
+        )
+        if decision_evidence_refs:
+            # A compiled technical-sufficiency decision already declares the
+            # exact normative requirement and the evidence needed to identify
+            # the achieved test level.  Bind the public target to those paired
+            # references instead of relying on the removed legacy rule that
+            # allowed any Source to cover a generic single target.  The
+            # decision's logical ``one_of`` describes acceptable technical
+            # options; every reference carried by the accepted decision is
+            # still required to audit why the selected option satisfies it.
+            evidence_targets = (
+                QueryVariant(
+                    target="技术试验充分性决策的规范依据",
+                    query=question,
+                    document_types=plan.document_types,
+                    required_refs=decision_evidence_refs,
+                    ref_operator="all_of",
+                ).with_contract(1),
+            )
+        if authority_anchor.is_strict and authority_anchor.authority_refs:
+            evidence_targets = tuple(
+                QueryVariant(
+                    target=(
+                        f"用户指定条款 {reference.standard_no} "
+                        f"{reference.clause_no}"
+                    ),
+                    query=f"{reference.standard_no} {reference.clause_no}",
+                    document_types=plan.document_types,
+                    required_refs=(
+                        EvidenceReference(
+                            reference.standard_no,
+                            reference.clause_no,
+                        ),
+                    ),
+                ).with_contract(index)
+                for index, reference in enumerate(authority_anchor.authority_refs, 1)
+            )
+        elif (
+            authority_anchor.is_strict
+            and len(authority_decision.filter_standard_numbers) == 1
+            and authority_anchor.clause_refs
+        ):
+            exact_standard = authority_decision.filter_standard_numbers[0]
+            evidence_targets = tuple(
+                QueryVariant(
+                    target=f"用户指定条款 {exact_standard} {clause_ref}",
+                    query=f"{exact_standard} {clause_ref}",
+                    document_types=plan.document_types,
+                    required_refs=(
+                        EvidenceReference(exact_standard, clause_ref),
+                    ),
+                ).with_contract(index)
+                for index, clause_ref in enumerate(authority_anchor.clause_refs, 1)
+            )
+        compound_status_required = bool(
+            plan.classification is not None
+            and "status_verification" in plan.classification.secondary_intents
+        )
+        if compound_status_required and not any(
+            target.coverage_binding == "status_metadata"
+            for target in evidence_targets
+        ):
+            evidence_targets = (
+                *evidence_targets,
+                RetrievalPlanner._status_metadata_variant(plan).with_contract(
+                    len(evidence_targets) + 1
+                ),
+            )
+        technical_stage_authority_refs: tuple[EvidenceReference, ...] = ()
+        retrieval_filters = filters
+        compound_document_titles = (
+            explicit_document_titles(plan.original_query)
+            if compound_status_required
+            else ()
+        )
+        if compound_status_required:
+            # Both branches answer facts about one explicitly named document.
+            # Scope the body search by the same deterministic identity used by
+            # the status branch; this is an internal Knowledge filter, not a
+            # public title-search API.
+            requested_numbers = tuple(
+                dict.fromkeys(
+                    normalized
+                    for value in plan.standard_numbers
+                    if (normalized := normalize_document_number(value))
+                )
+            )
+            if len(requested_numbers) == 1 or len(compound_document_titles) == 1:
+                retrieval_filters = dict(retrieval_filters)
+                if len(requested_numbers) == 1:
+                    retrieval_filters["standard_no"] = requested_numbers[0]
+                if len(compound_document_titles) == 1:
+                    retrieval_filters["document_title"] = compound_document_titles[0]
+        if plan.intent == "technical_stage_requirement":
+            required_stage_refs = tuple(
+                dict.fromkeys(
+                    reference
+                    for target in evidence_targets
+                    if target.required
+                    for reference in target.required_refs
+                )
+            )
+            useful_stage_refs = list(required_stage_refs)
+            if not authority_anchor.authority_refs:
+                allowed_standards = {
+                    self._normalized_standard_no(value)
+                    for value in authority_decision.filter_standard_numbers
+                }
+                useful_stage_refs.extend(
+                    EvidenceReference(standard_no, clause_no)
+                    for standard_no, clause_no in stage_requirement_evidence_refs(
+                        question
+                    )
+                    if (
+                        not authority_anchor.is_strict
+                        or self._normalized_standard_no(standard_no)
+                        in allowed_standards
+                    )
+                )
+            technical_stage_authority_refs = tuple(
+                dict.fromkeys(useful_stage_refs)
+            )
+            if technical_stage_authority_refs:
+                # The stage matrix has a deterministic, governed clause
+                # contract.  Route those paired references directly instead
+                # of asking several relevance searches to rediscover them.
+                # Non-blocking contextual/exception clauses may be carried in
+                # the same package, but target sufficiency is still computed
+                # only from ``required_stage_refs``.
+                # The public applied_filters remain the caller's scope; this
+                # internal narrowing is visible in the Knowledge trace.
+                retrieval_filters = dict(retrieval_filters)
+                retrieval_filters["authority_refs"] = [
+                    reference.to_payload()
+                    for reference in technical_stage_authority_refs
+                ]
+                if len(technical_stage_authority_refs) != 1:
+                    retrieval_filters.pop("clause_no", None)
         # A single direct clause can support a simple lookup. Once the model
         # identifies multiple independent targets, every target must be
         # supported before an answer is treated as complete.
@@ -355,17 +705,11 @@ class MiningQAAgent:
             technical_sufficiency_decision is None
             and
             len(evidence_targets) > 1
-            and plan.intent != "technical_stage_requirement"
+            and plan.intent
+            not in {"technical_stage_requirement", "document_structure_lookup"}
         )
         semantic_target_payload = tuple(
-            {
-                "target": variant.target,
-                "query": variant.query,
-                "document_types": variant.document_types,
-                "alternative_terms": variant.alternative_terms,
-                "required": variant.required,
-            }
-            for variant in evidence_targets
+            variant.to_target_payload() for variant in evidence_targets
         )
         required_evidence_targets = [
             variant.target for variant in evidence_targets if variant.required
@@ -383,12 +727,21 @@ class MiningQAAgent:
         knowledge_errors: list[dict[str, object]] = []
 
         kb_started = perf_counter()
-        initial_plans = self._initial_retrieval_plans(plan, planner_result.query_variants)
+        initial_plans = (
+            [plan]
+            if technical_stage_authority_refs
+            else self._initial_retrieval_plans(
+                plan,
+                planner_result.query_variants,
+            )
+        )
+        if compound_status_required:
+            initial_plans.append(self._status_metadata_query_plan(plan))
         initial_results = await asyncio.gather(
             *(
                 self.knowledge.search(
                     question,
-                    filters,
+                    retrieval_filters,
                     retrieval_plan,
                     retrieval_round=1,
                     **technical_decision_search_kwargs,
@@ -425,6 +778,8 @@ class MiningQAAgent:
             output = (
                 self._evidence_bundle_from_response(
                     response,
+                    request_id=request_id,
+                    trace_id=trace_id,
                     original_question=request.question,
                     retrieval_question=question,
                     evidence_targets=required_evidence_targets,
@@ -446,6 +801,7 @@ class MiningQAAgent:
                     authority_decision,
                     knowledge_errors,
                 ),
+                request_id=request_id,
             )
             return output
         t092_decision_integrity_error = (
@@ -456,6 +812,19 @@ class MiningQAAgent:
             if t092_decision_enabled
             else None
         )
+        knowledge_snapshot, snapshot_integrity_error = (
+            self._knowledge_snapshot_validation(
+                kb_results,
+                catalog_snapshot=authority_decision.knowledge_snapshot,
+            )
+        )
+        if snapshot_integrity_error:
+            knowledge_errors.append(
+                {
+                    "phase": "snapshot_validation",
+                    "error_type": snapshot_integrity_error,
+                }
+            )
         if plan.intent == "technical_stage_requirement":
             merged_hits = self._preserve_technical_stage_contract_hits(
                 merged_hits,
@@ -465,6 +834,7 @@ class MiningQAAgent:
         kb_result = kb_results[0]
         use_model_evidence = bool(
             not t092_decision_integrity_error
+            and not snapshot_integrity_error
             and
             technical_sufficiency_decision is None
             and (
@@ -501,7 +871,7 @@ class MiningQAAgent:
                         *(
                             self.knowledge.search(
                                 question,
-                                filters,
+                                retrieval_filters,
                                 supplemental_plan,
                                 retrieval_round=2,
                                 **technical_decision_search_kwargs,
@@ -531,6 +901,23 @@ class MiningQAAgent:
                                 kb_results,
                                 t092_decision_envelope or {},
                             )
+                        )
+                    knowledge_snapshot, snapshot_integrity_error = (
+                        self._knowledge_snapshot_validation(
+                            kb_results,
+                            catalog_snapshot=authority_decision.knowledge_snapshot,
+                        )
+                    )
+                    if snapshot_integrity_error and not any(
+                        row.get("phase") == "snapshot_validation"
+                        and row.get("error_type") == snapshot_integrity_error
+                        for row in knowledge_errors
+                    ):
+                        knowledge_errors.append(
+                            {
+                                "phase": "snapshot_validation",
+                                "error_type": snapshot_integrity_error,
+                            }
                         )
                     audit_hits = self._evidence_audit_hits(
                         merged_hits,
@@ -585,6 +972,20 @@ class MiningQAAgent:
                     else {}
                 ),
             )
+        if any(
+            target.coverage_binding == "status_metadata"
+            for target in evidence_targets
+        ):
+            # Status rows are protected governance evidence.  Preserve every
+            # row that reached the union so a reranker cannot delete a
+            # competing assertion before deterministic conflict checks.
+            status_hits = [
+                hit
+                for hit in merged_hits
+                if hit.get("source_type") == "official_metadata"
+                or "governance_status" in (hit.get("hit_type") or [])
+            ]
+            evidence_hits = self._merge_hits(evidence_hits, status_hits)
         sources = [self._source_from_hit(hit) for hit in evidence_hits]
         if t092_decision_enabled and not t092_decision_integrity_error:
             t092_decision_integrity_error = self._t092_one_of_source_integrity_error(
@@ -592,13 +993,67 @@ class MiningQAAgent:
                 sources,
                 t092_decision_envelope or {},
             )
-        if t092_decision_integrity_error:
+        if t092_decision_integrity_error or snapshot_integrity_error:
+            # Evidence whose producer identity is invalid cannot be exposed as
+            # a reusable citation, even under an insufficient status.  Keep
+            # only sanitized trace diagnostics and require a clean retry.
             sources = []
         sources = self._trim_source_quotes(question, sources, plan)
-        sources = filter_sources_to_anchor(authority_anchor, sources)
+        status_contract_present = any(
+            target.coverage_binding == "status_metadata"
+            for target in evidence_targets
+        )
+        if status_contract_present:
+            status_candidates = [
+                source
+                for source in sources
+                if source.source_type == "official_metadata"
+            ]
+            body_candidates = [
+                source
+                for source in sources
+                if source.source_type != "official_metadata"
+            ]
+            body_candidates = self._bind_compound_body_to_status_document(
+                plan,
+                body_candidates,
+                status_candidates,
+            )
+            sources = [
+                *filter_sources_to_anchor(authority_anchor, body_candidates),
+                *status_candidates,
+            ]
+        else:
+            sources = filter_sources_to_anchor(authority_anchor, sources)
+        # ``sources`` is the public evidence surface. Standard-body evidence
+        # must satisfy the schema-1.1 direct-source invariant. The only narrow
+        # exception is an explicit status-verification request backed by an
+        # approved, document-identified official metadata row. Keep the pre-
+        # partition list only for insufficiency-cause classification so a
+        # rejected locator is reported as governance-blocked rather than as a
+        # fictitious corpus/retrieval gap.
+        diagnostic_sources = list(sources)
+        status_metadata_allowed = status_contract_present
+        sources = [
+            source
+            for source in sources
+            if source_is_auditable_direct(source)
+            or (
+                status_metadata_allowed
+                and source_is_auditable_status_metadata(source)
+            )
+        ]
+        document_structure = self._document_structure_from_results(
+            kb_results,
+            require_all=plan.intent == "document_structure_lookup",
+        )
         authority_evidence_consistent = strict_sources_satisfy_anchor(
             authority_anchor,
-            sources,
+            (
+                [source for source in sources if source_is_auditable_direct(source)]
+                if status_contract_present
+                else sources
+            ),
         )
         if rerank_result is not None and use_model_evidence:
             deterministic_usable, deterministic_clause = self._evaluate_evidence(
@@ -640,6 +1095,122 @@ class MiningQAAgent:
                     else {}
                 ),
             )
+        if plan.intent == "document_structure_lookup":
+            auditable_sources = [
+                source for source in sources if source_is_auditable_direct(source)
+            ]
+            source_unit_ids = {
+                unit_id
+                for source in auditable_sources
+                for unit_id in source.content_unit_ids
+                if unit_id
+            }
+            structure_unit_ids = {
+                item.unit_id
+                for item in (document_structure.items if document_structure else [])
+                if item.unit_id
+            }
+            has_clause_evidence = bool(auditable_sources)
+            has_usable_evidence = bool(
+                document_structure
+                and document_structure.complete
+                and document_structure.items
+                and len(auditable_sources) == len(sources)
+                and structure_unit_ids
+                and structure_unit_ids.issubset(source_unit_ids)
+            )
+        legacy_usable_evidence = has_usable_evidence
+        document_structure_target_coverage = (
+            self._document_structure_target_source_coverage(
+                plan,
+                evidence_targets,
+                document_structure,
+                sources,
+            )
+        )
+        status_verification_target_coverage = (
+            self._status_verification_target_source_coverage(
+                plan,
+                evidence_targets,
+                sources,
+                diagnostic_sources=diagnostic_sources,
+            )
+        )
+        target_assessment = assess_target_coverage(
+            evidence_targets,
+            sources,
+            document_structure_target_id_coverage=(
+                document_structure_target_coverage
+            ),
+            status_verification_target_id_coverage=(
+                status_verification_target_coverage
+            ),
+            reranker_target_id_coverage=(
+                rerank_result.target_id_coverage
+                if (
+                    rerank_result
+                    and plan.intent != "document_structure_lookup"
+                )
+                else None
+            ),
+            reranker_candidates=audit_hits,
+            allow_status_metadata=status_metadata_allowed,
+            legacy_single_target_sufficient=legacy_usable_evidence,
+        )
+        governed_evidence_relations = [
+            relation
+            for result in kb_results
+            for relation in (result.coverage.get("evidence_relations") or [])
+            if isinstance(relation, dict)
+        ]
+        norm_comparison_proofs = [
+            proof
+            for result in kb_results
+            for proof in (result.coverage.get("norm_comparison_proofs") or [])
+            if isinstance(proof, dict)
+        ]
+        governed_evidence_relations.extend(
+            governed_conflict_relation_payloads(
+                norm_comparison_proofs,
+                corpus_snapshot_id=(
+                    knowledge_snapshot.corpus_snapshot_id
+                    if knowledge_snapshot is not None
+                    else None
+                ),
+            )
+        )
+        evidence_relations = list(
+            build_evidence_relations(
+                target_assessment.coverage,
+                sources,
+                governed_relations=governed_evidence_relations,
+                target_relations={
+                    target.target_id: {
+                        "relation": target.relation_role,
+                        "condition": target.relation_condition,
+                    }
+                    for target in evidence_targets
+                    if target.relation_role != "supports"
+                },
+                corpus_snapshot_id=(
+                    knowledge_snapshot.corpus_snapshot_id
+                    if knowledge_snapshot is not None
+                    else None
+                ),
+            )
+        )
+        has_reference_contract = any(
+            target.required and target.required_refs for target in evidence_targets
+        )
+        if has_reference_contract or semantic_evidence_required:
+            has_usable_evidence = target_assessment.all_required_covered
+        else:
+            has_usable_evidence = bool(
+                legacy_usable_evidence and target_assessment.all_required_covered
+            )
+        # Clause-level presence is intentionally independent from whether all
+        # required targets are complete.
+        has_clause_evidence = target_assessment.has_clause_level_evidence
         if t092_decision_integrity_error:
             has_usable_evidence = False
             has_clause_evidence = False
@@ -661,10 +1232,10 @@ class MiningQAAgent:
             notes.append("首轮证据不足，已按证据缺口执行第二轮受控检索。")
         if multi_query_count:
             notes.append(f"首轮使用 {multi_query_count} 条按证据目标约束的子查询补充召回。")
-        if rerank_result and semantic_evidence_required and rerank_result.missing_targets:
+        if target_assessment.missing_labels:
             notes.append(
                 "以下独立证据目标未获得直接条款："
-                + "；".join(rerank_result.missing_targets)
+                + "；".join(target_assessment.missing_labels)
             )
         if supplemental_error_count:
             notes.append("部分检索查询执行失败，已使用其余成功结果继续完成证据审查。")
@@ -706,40 +1277,124 @@ class MiningQAAgent:
                 3,
             ),
         )
-        needs_supplement = not has_usable_evidence or bool(kb_result.coverage.get("needs_web_supplement"))
+        if snapshot_integrity_error:
+            # Evidence 1.1 is an auditable contract.  A bundle that cannot be
+            # bound to the exact runtime and corpus snapshot must never be
+            # advertised as ready, even when its quotations otherwise look
+            # sufficient.  Keep clause presence separate so callers can still
+            # distinguish usable-looking evidence from a complete evidence
+            # package.
+            has_usable_evidence = False
+            notes.append(
+                "知识服务未返回一致、可验证的运行时与语料快照，当前证据包不能标记为 ready。"
+            )
+        exhaustive_research_required = bool(
+            plan.intent == "related_documents"
+            and plan.exhaustive_search
+            and not (
+                document_structure
+                and document_structure.complete
+                and document_structure.items
+            )
+        )
+        if exhaustive_research_required:
+            has_usable_evidence = False
+            notes.append(
+                "该问题要求全库穷举，当前同步证据检索不能证明清单完整性。"
+            )
+        reason_codes = (
+            []
+            if has_usable_evidence
+            else self._insufficiency_reason_codes(
+                kb_results=kb_results,
+                sources=diagnostic_sources,
+                merged_hits=merged_hits,
+                missing_targets=target_assessment.missing_labels,
+                missing_target_ids=tuple(
+                    item.target_id
+                    for item in target_assessment.coverage
+                    if item.required and item.status != "covered"
+                ),
+                evidence_targets=evidence_targets,
+                planner_error=planner_result.error,
+                reranker_error=(rerank_result.error if rerank_result else None),
+                authority_consistent=authority_evidence_consistent,
+                decision_integrity_error=(
+                    t092_decision_integrity_error or snapshot_integrity_error
+                ),
+                allow_status_metadata=status_metadata_allowed,
+            )
+        )
+        if (
+            exhaustive_research_required
+            and "exhaustive_research_required" not in reason_codes
+        ):
+            reason_codes.append("exhaustive_research_required")
+        if (
+            plan.intent == "document_structure_lookup"
+            and not has_usable_evidence
+            and "structure_incomplete" not in reason_codes
+        ):
+            explicit_structure_failure = bool(
+                document_structure is not None
+                and (
+                    not document_structure.complete
+                    or bool(document_structure.anomalies)
+                )
+            )
+            otherwise_unexplained_missing_structure = bool(
+                document_structure is None and not reason_codes
+            )
+            if explicit_structure_failure or otherwise_unexplained_missing_structure:
+                reason_codes.append("structure_incomplete")
+        true_document_gap = "snapshot_document_absent" in reason_codes
         if t092_decision_integrity_error:
             notes.append("决策完整性错误不作为知识缺口，也不触发联网补充。")
-        elif needs_supplement and self.settings.enable_sync_web_supplement:
-            notes.append("本地知识库证据不足，建议补充官方元数据、全文入口或 OCR 任务。")
-            web_result = await self.web.search(question)
-            sources.extend(web_result.sources)
-            retrieval.web_hits = len(web_result.sources)
-            notes.extend(web_result.notes)
-            staged_count = await self.knowledge.create_candidates(
-                question,
-                [source.model_dump(exclude_none=True) for source in web_result.sources],
+        elif true_document_gap:
+            notes.append(
+                "当前已验证知识快照未收录目标文件，已返回受治理的补库动作；"
+                "本次公共读请求不自动联网，也不写入候选暂存区或正式知识库。"
             )
-            if staged_count:
-                notes.append(f"已将 {staged_count} 条联网候选来源写入候选暂存区，等待管理员审核后入库。")
-        elif needs_supplement:
-            notes.append("本地知识库证据不足，已进入异步补库流程；本次请求不等待联网搜索或 OCR。")
+        elif not has_usable_evidence:
+            notes.append("本次不足源于检索、映射、结构或治理状态，不作为普通文档补库任务。")
 
         limitations = Limitations(has_clause_level_evidence=has_clause_evidence, notes=notes)
+        norm_status, manual_review_required = norm_comparison_signal(
+            question,
+            sources,
+            governed_proofs=norm_comparison_proofs,
+            corpus_snapshot_id=(
+                knowledge_snapshot.corpus_snapshot_id
+                if knowledge_snapshot is not None
+                else None
+            ),
+        )
+        if any(relation.relation == "conflicts" for relation in evidence_relations):
+            norm_status = "conflict_or_uncertain"
+            manual_review_required = True
+        recommended_action = self._recommended_action(
+            reason_codes=reason_codes,
+            plan=plan,
+            manual_review_required=manual_review_required,
+            document_structure=document_structure,
+        )
 
         if not has_usable_evidence:
-            gap_task = (
-                None
-                if evidence_only or t092_decision_integrity_error
-                else self.gap_tasks.create(question, domain_decision, len(sources))
-            )
+            # Public read requests return a deterministic governance action;
+            # they do not create a persistent task as a hidden side effect.
+            # This makes repeated Ask/Evidence calls idempotent.  Candidate
+            # discovery, OCR and snapshot promotion remain explicit governed
+            # workflows outside the immutable production corpus.
+            gap_task = None
             response = AskResponse(
-                answer=self._insufficient_answer(request.question, notes),
-                session_id=session_id,
-                status=(
-                    "insufficient_evidence"
-                    if t092_decision_integrity_error
-                    else "queued_for_enrichment"
+                answer=self._insufficient_answer(
+                    request.question,
+                    notes,
+                    reason_codes=reason_codes,
+                    recommended_action=recommended_action,
                 ),
+                session_id=session_id,
+                status="insufficient_evidence",
                 sources=sources,
                 retrieval=retrieval,
                 limitations=limitations,
@@ -754,28 +1409,28 @@ class MiningQAAgent:
                 query_classification=(
                     plan.classification.to_payload() if plan.classification else None
                 ),
+                reason_codes=reason_codes,
+                knowledge_snapshot=knowledge_snapshot,
+                recommended_action=recommended_action,
             )
             response.retrieval.total_ms = round((perf_counter() - started) * 1000, 3)
-            missing_evidence = list(
-                dict.fromkeys(
-                    [
-                        *(rerank_result.missing_targets if rerank_result else ()),
-                        *(
-                            rerank_result.missing_evidence_groups
-                            if rerank_result
-                            else ()
-                        ),
-                    ]
-                    or required_evidence_targets
-                )
-            )
+            missing_evidence = list(target_assessment.missing_labels)
             output = (
                 self._evidence_bundle_from_response(
                     response,
+                    request_id=request_id,
+                    trace_id=trace_id,
                     original_question=request.question,
                     retrieval_question=question,
                     evidence_targets=required_evidence_targets,
                     missing_evidence=missing_evidence,
+                    target_coverage=list(target_assessment.coverage),
+                    evidence_relations=evidence_relations,
+                    applied_filters=applied_filters,
+                    document_structure=document_structure,
+                    norm_comparison_status=norm_status,
+                    manual_review_required=manual_review_required,
+                    recommended_action=recommended_action,
                 )
                 if evidence_only
                 else response
@@ -793,6 +1448,7 @@ class MiningQAAgent:
                     authority_decision,
                     knowledge_errors,
                 ),
+                request_id=request_id,
             )
             return output
 
@@ -803,6 +1459,8 @@ class MiningQAAgent:
                 else "medium" if sources else "low"
             )
             response = EvidenceBundleResponse(
+                request_id=request_id,
+                trace_id=trace_id,
                 session_id=session_id,
                 question=request.question,
                 retrieval_question=question,
@@ -817,6 +1475,15 @@ class MiningQAAgent:
                 ),
                 evidence_targets=required_evidence_targets,
                 missing_evidence=[],
+                target_coverage=list(target_assessment.coverage),
+                evidence_relations=evidence_relations,
+                reason_codes=[],
+                knowledge_snapshot=knowledge_snapshot,
+                applied_filters=applied_filters,
+                norm_comparison_status=norm_status,
+                manual_review_required=manual_review_required,
+                document_structure=document_structure,
+                recommended_action=recommended_action,
             )
             response.retrieval.total_ms = round((perf_counter() - started) * 1000, 3)
             self._write_trace(
@@ -832,6 +1499,7 @@ class MiningQAAgent:
                     authority_decision,
                     knowledge_errors,
                 ),
+                request_id=request_id,
             )
             return response
 
@@ -1004,6 +1672,12 @@ class MiningQAAgent:
             query_classification=(
                 plan.classification.to_payload() if plan.classification else None
             ),
+            reason_codes=(
+                ["decision_integrity_error"]
+                if t092_deterministic_answer_failed
+                else []
+            ),
+            knowledge_snapshot=knowledge_snapshot,
         )
         response.retrieval.total_ms = round((perf_counter() - started) * 1000, 3)
         if ANSWER_CACHE_ENABLED and self._is_cacheable_question(question):
@@ -1021,6 +1695,7 @@ class MiningQAAgent:
                 authority_decision,
                 knowledge_errors,
             ),
+            request_id=request_id,
         )
         return response
 
@@ -1043,15 +1718,51 @@ class MiningQAAgent:
                     for standard_no in anchor.standard_numbers
                 )
             )
+        except ValidationError:
+            return AuthorityCatalogDecision(
+                anchor=anchor,
+                proceed=False,
+                blocked_standard_numbers=anchor.standard_numbers,
+                reason=(
+                    KNOWLEDGE_SNAPSHOT_INTEGRITY_PREFIX
+                    + "catalog_snapshot_schema_invalid"
+                ),
+            )
         except Exception:
             return AuthorityCatalogDecision(
                 anchor=anchor,
                 proceed=False,
                 blocked_standard_numbers=anchor.standard_numbers,
-                reason="标准目录验证失败，无法确认用户指定依据的存在性和治理状态。",
+                reason=(
+                    KNOWLEDGE_SERVICE_UNAVAILABLE_PREFIX
+                    + "catalog_request_failed"
+                ),
             )
         items = [item for response in responses for item in response.items]
-        return evaluate_authority_catalog(anchor, items)
+        snapshot, snapshot_error = self._knowledge_snapshot_from_payloads(
+            [
+                (
+                    response.knowledge_snapshot.model_dump(mode="json")
+                    if response.knowledge_snapshot is not None
+                    else None
+                )
+                for response in responses
+            ]
+        )
+        if snapshot_error:
+            return AuthorityCatalogDecision(
+                anchor=anchor,
+                proceed=False,
+                blocked_standard_numbers=anchor.standard_numbers,
+                reason=KNOWLEDGE_SNAPSHOT_INTEGRITY_PREFIX + snapshot_error,
+            )
+        decision = evaluate_authority_catalog(anchor, items)
+        return replace(
+            decision,
+            knowledge_snapshot=(
+                snapshot.model_dump(mode="json") if snapshot is not None else None
+            ),
+        )
 
     @staticmethod
     def _authority_anchor_rejection_response(
@@ -1063,7 +1774,25 @@ class MiningQAAgent:
     ) -> AskResponse:
         numbers = "、".join(decision.anchor.standard_numbers)
         clauses = "、".join(decision.anchor.clause_refs)
-        if decision.missing_standard_numbers:
+        snapshot_integrity_error = bool(
+            decision.reason
+            and decision.reason.startswith(KNOWLEDGE_SNAPSHOT_INTEGRITY_PREFIX)
+        )
+        knowledge_service_unavailable = bool(
+            decision.reason
+            and decision.reason.startswith(KNOWLEDGE_SERVICE_UNAVAILABLE_PREFIX)
+        )
+        if snapshot_integrity_error:
+            answer = (
+                "知识服务返回的证据快照身份缺失、版本不受支持或相互冲突，"
+                f"因此当前无法核验用户指定依据 **{numbers}**，也不能形成条款级结论。"
+            )
+        elif knowledge_service_unavailable:
+            answer = (
+                f"知识服务暂时不可用，当前无法核验用户指定依据 **{numbers}**，"
+                "因此本次停止作答。请稍后重试。"
+            )
+        elif decision.missing_standard_numbers:
             answer = (
                 f"当前知识库无法核验用户指定的标准号 **{numbers}**，"
                 f"因此不能依据该标准{f'第{clauses}条' if clauses else ''}给出结论。"
@@ -1081,6 +1810,23 @@ class MiningQAAgent:
                 "因此本次停止作答。"
             )
         notes = [decision.reason or "用户指定依据未通过确定性权威锚点验证。"]
+        reason_codes = (
+            ["decision_integrity_error"]
+            if snapshot_integrity_error
+            else ["knowledge_service_unavailable"]
+            if knowledge_service_unavailable
+            else ["snapshot_document_absent"]
+            if decision.missing_standard_numbers
+            else ["governance_blocked"]
+            if decision.blocked_standard_numbers
+            else ["knowledge_service_unavailable"]
+        )
+        recommended_action = MiningQAAgent._recommended_action(
+            reason_codes=reason_codes,
+            plan=plan,
+            manual_review_required=False,
+            document_structure=None,
+        )
         response = AskResponse(
             answer=answer,
             session_id=session_id,
@@ -1092,6 +1838,13 @@ class MiningQAAgent:
             query_classification=(
                 plan.classification.to_payload() if plan.classification else None
             ),
+            reason_codes=reason_codes,
+            knowledge_snapshot=(
+                KnowledgeSnapshot.model_validate(decision.knowledge_snapshot)
+                if decision.knowledge_snapshot
+                else None
+            ),
+            recommended_action=recommended_action,
         )
         response.retrieval.total_ms = round((perf_counter() - started) * 1000, 3)
         return response
@@ -1132,6 +1885,7 @@ class MiningQAAgent:
             query_classification=(
                 plan.classification.to_payload() if plan.classification else None
             ),
+            reason_codes=["knowledge_service_unavailable"],
         )
         response.retrieval.total_ms = round((perf_counter() - started) * 1000, 3)
         return response
@@ -1155,6 +1909,11 @@ class MiningQAAgent:
     ) -> list[QueryPlan]:
         """Build independent first-round searches for model-identified evidence goals."""
         plans = [plan]
+        if plan.intent == "document_structure_lookup":
+            # A structure lookup is a deterministic, single-document subtree
+            # enumeration.  Additional semantic variants would only repeat
+            # the same subtree and could introduce cross-round disagreement.
+            return plans
         if not self.settings.controlled_multi_query_enabled:
             return plans
         # A simple deterministic lookup has one evidence objective.  A model
@@ -1194,15 +1953,14 @@ class MiningQAAgent:
                     plan,
                     retrieval_query=retrieval_query,
                     # A deterministic anchor is useful for the primary search,
-                    # but must not suppress a second legal relation discovered
-                    # by the semantic planner. Explicit user scopes stay intact.
+                    # but must not suppress a second relation discovered by
+                    # the semantic planner.  Explicit authority remains
+                    # enforced by the separate governed Knowledge filters.
                     candidate_title_terms=(
                         plan.candidate_title_terms if preserve_explicit_scope else ()
                     ),
                     standard_numbers=plan.standard_numbers if preserve_explicit_scope else (),
-                    scope_origin=(
-                        plan.scope_origin if preserve_explicit_scope else "semantic_target"
-                    ),
+                    scope_origin="semantic_target",
                     document_types=variant.document_types or plan.document_types,
                     # The target query supplies its own relation. Reusing the
                     # parent query's AND groups can otherwise discard a valid
@@ -1218,6 +1976,98 @@ class MiningQAAgent:
             if len(plans) > limit:
                 break
         return plans
+
+    @staticmethod
+    def _status_metadata_query_plan(plan: QueryPlan) -> QueryPlan:
+        """Compile the status branch of an explicit compound question.
+
+        The original body plan remains untouched for clause retrieval.  This
+        sibling plan exists only to ask the immutable Store for the exact
+        document's official status row, so status words cannot redirect the
+        body route and body relevance cannot stand in for metadata.
+        """
+
+        if plan.classification is None:
+            return plan
+        return replace(
+            plan,
+            intent="standard_selection",
+            retrieval_query=plan.normalized_query,
+            search_mode="catalog",
+            required_evidence_groups=(),
+            comparison_dimensions=(),
+            exhaustive_search=False,
+            classification=replace(
+                plan.classification,
+                primary_intent="status_verification",
+                secondary_intents=(),
+            ),
+            retrieval_branch="status_metadata",
+        )
+
+    @staticmethod
+    def _bind_compound_body_to_status_document(
+        plan: QueryPlan,
+        body_sources: list[Source],
+        status_sources: list[Source],
+    ) -> list[Source]:
+        """Keep body evidence bound to the compound request's status document.
+
+        A status row and a body clause are two evidence roles, not two document
+        identities.  The body can survive only when exactly one determinate
+        official metadata row matches every explicit identity supplied by the
+        user, and its immutable ``document_id`` matches the body Source.  This
+        prevents a reranker from composing ``document A status + document B
+        body`` into an apparently complete answer.
+        """
+
+        classification = plan.classification
+        if (
+            classification is None
+            or "status_verification" not in classification.secondary_intents
+        ):
+            return body_sources
+        requested_numbers = {
+            normalize_document_number(value)
+            for value in plan.standard_numbers
+            if normalize_document_number(value)
+        }
+        requested_titles = set(explicit_document_titles(plan.original_query))
+        if (
+            len(requested_numbers) > 1
+            or len(requested_titles) > 1
+            or (not requested_numbers and not requested_titles)
+        ):
+            return []
+
+        def matches_identity(source: Source) -> bool:
+            return bool(
+                (
+                    not requested_numbers
+                    or normalize_document_number(source.standard_no)
+                    in requested_numbers
+                )
+                and (
+                    not requested_titles
+                    or normalize_document_title(source.title)
+                    in requested_titles
+                )
+            )
+
+        matching_status = [
+            source
+            for source in status_sources
+            if matches_identity(source)
+            and source_has_determinate_status_metadata(source)
+        ]
+        if len(matching_status) != 1:
+            return []
+        document_id = matching_status[0].document_id
+        return [
+            source
+            for source in body_sources
+            if source.document_id == document_id and matches_identity(source)
+        ]
 
     @staticmethod
     def _evidence_audit_hits(
@@ -1409,10 +2259,29 @@ class MiningQAAgent:
         authority_decision: AuthorityCatalogDecision | None = None,
         knowledge_errors: list[dict[str, object]] | None = None,
     ) -> dict:
+        snapshot_integrity_failed = any(
+            row.get("phase") == "snapshot_validation"
+            for row in (knowledge_errors or [])
+        )
+
+        def trace_coverage(result) -> dict:
+            coverage = dict(result.coverage)
+            if snapshot_integrity_failed:
+                # On a producer-identity conflict, recording either side's raw
+                # runtime/corpus/version/hash values can misleadingly bless one
+                # of the conflicting identities and unnecessarily expands the
+                # trace surface.  Keep only the sanitized conflict class in
+                # knowledge_errors.  Normal traces retain the full snapshot.
+                coverage.pop("knowledge_snapshot", None)
+            return coverage
+
+        authority_payload = (
+            authority_decision.to_payload() if authority_decision else None
+        )
+        if snapshot_integrity_failed and authority_payload is not None:
+            authority_payload.pop("knowledge_snapshot", None)
         return {
-            "authority_anchor": (
-                authority_decision.to_payload() if authority_decision else None
-            ),
+            "authority_anchor": authority_payload,
             "planner": {
                 "used": planner_result.used,
                 "elapsed_ms": round(planner_result.elapsed_ms, 3),
@@ -1428,10 +2297,16 @@ class MiningQAAgent:
                 ],
                 "evidence_targets": [
                     {
+                        "target_id": target.target_id,
                         "target": target.target,
                         "query": target.query,
                         "document_types": target.document_types,
                         "required": target.required,
+                        "required_refs": [
+                            reference.to_payload()
+                            for reference in target.required_refs
+                        ],
+                        "ref_operator": target.ref_operator,
                     }
                     for target in planner_result.evidence_targets
                 ],
@@ -1439,7 +2314,7 @@ class MiningQAAgent:
             "knowledge_rounds": [
                 {
                     "retrieval": result.retrieval,
-                    "coverage": result.coverage,
+                    "coverage": trace_coverage(result),
                     "candidate_count_returned": len(result.results),
                     "candidate_sources": [
                         {
@@ -1470,6 +2345,732 @@ class MiningQAAgent:
             else None,
             "generation": generation or {"used": False},
         }
+
+    @staticmethod
+    def _knowledge_snapshot_from_payloads(
+        raw_snapshots: list[object],
+    ) -> tuple[KnowledgeSnapshot | None, str | None]:
+        """Validate producer-owned snapshot identities without repairing them.
+
+        A quotation and its snapshot identity are one auditable fact.  The
+        consumer cannot invent a missing contract version or normalize a
+        conflicting runtime into agreement.  Error values intentionally name
+        only the conflict class so traces do not need to copy producer values.
+        """
+
+        if not raw_snapshots:
+            return None, "snapshot_missing"
+        if any(not isinstance(raw, dict) for raw in raw_snapshots):
+            return None, "snapshot_missing"
+        payloads = [raw for raw in raw_snapshots if isinstance(raw, dict)]
+
+        versions = [raw.get("evidence_contract_version") for raw in payloads]
+        if any(value is None or not str(value).strip() for value in versions):
+            return None, "contract_version_missing"
+        if len({str(value) for value in versions}) != 1:
+            return None, "contract_version_conflict"
+        if str(versions[0]) != "1.1":
+            return None, "contract_version_unsupported"
+
+        runtime_ids = [raw.get("evidence_runtime_id") for raw in payloads]
+        if any(value is None or not str(value).strip() for value in runtime_ids):
+            return None, "runtime_id_missing"
+        if len({str(value) for value in runtime_ids}) != 1:
+            return None, "runtime_conflict"
+
+        corpus_ids = [raw.get("corpus_snapshot_id") for raw in payloads]
+        if any(value is None or not str(value).strip() for value in corpus_ids):
+            return None, "corpus_snapshot_id_missing"
+        if len({str(value) for value in corpus_ids}) != 1:
+            return None, "corpus_conflict"
+
+        snapshots: list[KnowledgeSnapshot] = []
+        for raw in payloads:
+            try:
+                snapshots.append(KnowledgeSnapshot.model_validate(raw))
+            except (TypeError, ValueError):
+                return None, "snapshot_schema_invalid"
+        canonical = {
+            json.dumps(
+                snapshot.model_dump(mode="json"),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            for snapshot in snapshots
+        }
+        if len(canonical) != 1:
+            return None, "snapshot_metadata_conflict"
+        return snapshots[0], None
+
+    @staticmethod
+    def _knowledge_snapshot_validation(
+        kb_results: list,
+        *,
+        catalog_snapshot: dict | None = None,
+    ) -> tuple[KnowledgeSnapshot | None, str | None]:
+        raw_snapshots: list[object] = []
+        if catalog_snapshot is not None:
+            raw_snapshots.append(catalog_snapshot)
+        raw_snapshots.extend(
+            result.coverage.get("knowledge_snapshot") for result in kb_results
+        )
+        return MiningQAAgent._knowledge_snapshot_from_payloads(raw_snapshots)
+
+    @staticmethod
+    def _knowledge_snapshot_from_results(kb_results: list) -> KnowledgeSnapshot | None:
+        """Compatibility accessor; validation details are available separately."""
+
+        snapshot, _ = MiningQAAgent._knowledge_snapshot_validation(kb_results)
+        return snapshot
+
+    @staticmethod
+    def _document_structure_from_results(
+        kb_results: list,
+        *,
+        require_all: bool = False,
+    ) -> DocumentStructureResult | None:
+        """Return one validated structure subtree shared by all search rounds.
+
+        Structure enumeration is an auditable deterministic route.  A missing,
+        malformed, or conflicting payload must therefore fail closed instead
+        of choosing whichever round happened to be first.
+        """
+
+        if not kb_results:
+            return None
+        structures: list[DocumentStructureResult] = []
+        for result in kb_results:
+            raw = result.coverage.get("document_structure")
+            if raw is None:
+                if require_all:
+                    return None
+                continue
+            if not isinstance(raw, dict):
+                return None
+            try:
+                structures.append(DocumentStructureResult.model_validate(raw))
+            except (TypeError, ValueError):
+                return None
+        if not structures:
+            return None
+        canonical = {
+            json.dumps(
+                item.model_dump(mode="json"),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            for item in structures
+        }
+        if len(canonical) == 1:
+            return structures[0]
+        first = structures[0]
+        return first.model_copy(
+            update={
+                "complete": False,
+                "anomalies": [
+                    *first.anomalies,
+                    {
+                        "anomaly_type": "structure_snapshot_mismatch",
+                        "severity": "error",
+                        "detail": (
+                            "retrieval rounds returned different structure subtrees"
+                        ),
+                    },
+                ],
+            }
+        )
+
+    @staticmethod
+    def _normalized_structure_standard_no(value: object) -> str:
+        normalized = unicodedata.normalize("NFKC", str(value or "")).upper()
+        return re.sub(r"[^A-Z0-9]+", "", normalized)
+
+    @staticmethod
+    def _normalized_structure_parent(value: object) -> str:
+        normalized = unicodedata.normalize("NFKC", str(value or "")).upper()
+        normalized = re.sub(r"\s+", "", normalized)
+        return normalized.removeprefix("附录")
+
+    @staticmethod
+    def _structure_range(value: object) -> tuple[str, ...] | None:
+        """Return one exact, contiguous appendix-child range when declared."""
+
+        normalized = unicodedata.normalize("NFKC", str(value or "")).upper()
+        normalized = normalized.translate(
+            str.maketrans({"。": ".", "．": ".", "–": "—", "－": "—"})
+        )
+        matches = re.findall(
+            r"(?<![A-Z0-9])([A-Z])\s*\.\s*(\d{1,3})\s*"
+            r"(?:—|-|~|～|至)\s*(?:([A-Z])\s*\.\s*)?(\d{1,3})"
+            r"(?![A-Z0-9])",
+            normalized,
+        )
+        if len(matches) != 1:
+            return None
+        start_prefix, start_raw, end_prefix, end_raw = matches[0]
+        end_prefix = end_prefix or start_prefix
+        start = int(start_raw)
+        end = int(end_raw)
+        if start_prefix != end_prefix or start < 1 or end < start or end - start > 200:
+            return None
+        return tuple(f"{start_prefix}.{number}" for number in range(start, end + 1))
+
+    @classmethod
+    def _document_structure_target_source_coverage(
+        cls,
+        plan: QueryPlan,
+        targets: tuple[QueryVariant, ...],
+        document_structure: DocumentStructureResult | None,
+        sources: list[Source],
+    ) -> dict[str, tuple[int, ...]]:
+        """Bind a complete governed outline to its one evidence target.
+
+        This is not a relevance shortcut.  It accepts only the specialised
+        single-document structure route and proves a one-to-one relationship
+        between every governed heading node and every final, auditable Source.
+        Any ambiguity fails closed and leaves target coverage unresolved.
+        """
+
+        if plan.intent != "document_structure_lookup" or document_structure is None:
+            return {}
+        if (
+            not document_structure.complete
+            or not document_structure.items
+            or document_structure.anomalies
+        ):
+            return {}
+
+        required_targets = [target for target in targets if target.required]
+        if (
+            len(required_targets) != 1
+            or not required_targets[0].target_id
+            or required_targets[0].required_refs
+        ):
+            return {}
+        target = required_targets[0]
+
+        requested_standards = {
+            cls._normalized_structure_standard_no(value)
+            for value in plan.standard_numbers
+            if cls._normalized_structure_standard_no(value)
+        }
+        structure_standard = cls._normalized_structure_standard_no(
+            document_structure.standard_no
+        )
+        if (
+            len(requested_standards) != 1
+            or not structure_standard
+            or requested_standards != {structure_standard}
+            or not document_structure.document_id.strip()
+        ):
+            return {}
+
+        query_text = unicodedata.normalize(
+            "NFKC",
+            plan.original_query or plan.normalized_query,
+        ).upper()
+        requested_parents = {
+            cls._normalized_structure_parent(f"附录{letter}")
+            for letter in re.findall(r"附录\s*([A-Z])", query_text)
+        }
+        structure_parent = cls._normalized_structure_parent(document_structure.parent)
+        if (
+            len(requested_parents) != 1
+            or not structure_parent
+            or requested_parents != {structure_parent}
+        ):
+            return {}
+
+        requested_range = cls._structure_range(query_text)
+        declared_range = cls._structure_range(document_structure.expected_range)
+        query_has_range_syntax = bool(
+            re.search(
+                r"[A-Z]\s*[.。．]\s*\d{1,3}\s*(?:—|–|－|-|~|～|至)",
+                query_text,
+            )
+        )
+        if declared_range is None or (query_has_range_syntax and requested_range is None):
+            return {}
+        if requested_range is not None:
+            if requested_range != declared_range:
+                return {}
+
+        items = document_structure.items
+        if any(item.node_role != "heading" for item in items):
+            return {}
+        node_ids = [item.node_id.strip() for item in items]
+        clauses = [
+            re.sub(r"\s+", "", unicodedata.normalize("NFKC", item.clause_no)).upper()
+            for item in items
+        ]
+        orders = [item.order for item in items]
+        if (
+            any(not node_id for node_id in node_ids)
+            or len(node_ids) != len(set(node_ids))
+            or any(not clause for clause in clauses)
+            or len(clauses) != len(set(clauses))
+            or orders != list(range(1, len(items) + 1))
+            or any(
+                cls._normalized_structure_parent(item.parent_clause_no)
+                != structure_parent
+                for item in items
+            )
+        ):
+            return {}
+        effective_range = requested_range or declared_range
+        if effective_range is not None and tuple(clauses) != effective_range:
+            return {}
+
+        if len(sources) != len(items):
+            return {}
+        source_locators: list[set[str]] = []
+        for source in sources:
+            if (
+                not source_is_auditable_direct(source)
+                or source.document_id != document_structure.document_id
+                or cls._normalized_structure_standard_no(source.standard_no)
+                != structure_standard
+            ):
+                return {}
+            locators = {
+                str(value).strip()
+                for value in (
+                    source.retrieval_unit_id,
+                    source.unit_id,
+                    source.chunk_id,
+                    *source.content_unit_ids,
+                )
+                if str(value or "").strip()
+            }
+            if not locators:
+                return {}
+            source_locators.append(locators)
+
+        covered_indices: list[int] = []
+        used_source_indices: set[int] = set()
+        for item, clause in zip(items, clauses):
+            unit_id = str(item.unit_id or "").strip()
+            content_unit_ids = {
+                str(value).strip()
+                for value in item.content_unit_ids
+                if str(value or "").strip()
+            }
+            if not unit_id or not content_unit_ids or unit_id not in content_unit_ids:
+                return {}
+            node_locators = {unit_id, *content_unit_ids}
+            matches = [
+                index
+                for index, (source, locators) in enumerate(
+                    zip(sources, source_locators),
+                    1,
+                )
+                if node_locators.intersection(locators)
+                and re.sub(
+                    r"\s+",
+                    "",
+                    unicodedata.normalize("NFKC", str(source.chapter or "")),
+                ).upper()
+                == clause
+            ]
+            if len(matches) != 1 or matches[0] in used_source_indices:
+                return {}
+            used_source_indices.add(matches[0])
+            covered_indices.append(matches[0])
+
+        if used_source_indices != set(range(1, len(sources) + 1)):
+            return {}
+        return {target.target_id: tuple(covered_indices)}
+
+    @staticmethod
+    def _status_verification_target_source_coverage(
+        plan: QueryPlan,
+        targets: tuple[QueryVariant, ...],
+        sources: list[Source],
+        *,
+        diagnostic_sources: list[Source] | None = None,
+    ) -> dict[str, tuple[int, ...]]:
+        """Bind one named document's status target to official metadata.
+
+        Status is a governance assertion, not an inference from body text.
+        The query must name exactly one document by number, exact book title,
+        or both, and exactly one approved metadata Source must assert a
+        determinate status. Duplicate rows, partial-title matches, ordinary
+        body Sources and conflicting status rows all fail closed.
+        """
+
+        if (
+            plan.classification is None
+            or (
+                plan.classification.primary_intent != "status_verification"
+                and "status_verification"
+                not in plan.classification.secondary_intents
+            )
+        ):
+            return {}
+        requested_standards = {
+            normalize_document_number(value)
+            for value in plan.standard_numbers
+            if normalize_document_number(value)
+        }
+        status_targets = [
+            target
+            for target in targets
+            if target.required and target.coverage_binding == "status_metadata"
+        ]
+        requested_titles = explicit_document_titles(plan.original_query)
+        if (
+            len(status_targets) != 1
+            or not status_targets[0].target_id
+            or status_targets[0].required_refs
+            or len(requested_standards) > 1
+            or len(requested_titles) > 1
+            or (not requested_standards and not requested_titles)
+        ):
+            return {}
+
+        requested_standard = (
+            next(iter(requested_standards)) if requested_standards else None
+        )
+        requested_title = requested_titles[0] if requested_titles else None
+        identity_pool = (
+            diagnostic_sources if diagnostic_sources is not None else sources
+        )
+        identity_matches = [
+            source
+            for source in identity_pool
+            if source.source_type == "official_metadata"
+            and (
+                requested_standard is None
+                or normalize_document_number(source.standard_no)
+                == requested_standard
+            )
+            and (
+                requested_title is None
+                or normalize_document_title(source.title) == requested_title
+            )
+        ]
+        if len(identity_matches) != 1:
+            return {}
+        source = identity_matches[0]
+        if not source_has_determinate_status_metadata(source):
+            return {}
+        final_matches = [
+            index
+            for index, final_source in enumerate(sources, 1)
+            if final_source.document_id == source.document_id
+            and (
+                requested_standard is None
+                or normalize_document_number(final_source.standard_no)
+                == requested_standard
+            )
+            and (
+                requested_title is None
+                or normalize_document_title(final_source.title) == requested_title
+            )
+            and source_has_determinate_status_metadata(final_source)
+        ]
+        if len(final_matches) != 1:
+            return {}
+        return {status_targets[0].target_id: (final_matches[0],)}
+
+    @staticmethod
+    def _insufficiency_reason_codes(
+        *,
+        kb_results: list,
+        sources: list[Source],
+        merged_hits: list[dict],
+        missing_targets: tuple[str, ...],
+        evidence_targets: tuple[QueryVariant, ...] = (),
+        missing_target_ids: tuple[str, ...] = (),
+        planner_error: str | None,
+        reranker_error: str | None,
+        authority_consistent: bool,
+        decision_integrity_error: str | None,
+        allow_status_metadata: bool = False,
+    ) -> list[str]:
+        allowed = {
+            "snapshot_document_absent",
+            "snapshot_clause_absent",
+            "retrieval_miss",
+            "target_mapping_failure",
+            "structure_incomplete",
+            "governance_blocked",
+            "planner_or_reranker_error",
+            "knowledge_service_unavailable",
+            "decision_integrity_error",
+            "exhaustive_research_required",
+        }
+        internal_reason_map = {
+            "scope_filter_conflict": "planner_or_reranker_error",
+            "invalid_authority_scope": "planner_or_reranker_error",
+        }
+        if decision_integrity_error:
+            # A producer-identity failure means the remaining payload cannot
+            # establish independent corpus facts.  Do not blend untrusted
+            # absence/mapping claims into the public diagnosis.
+            return ["decision_integrity_error"]
+        codes: list[str] = []
+        store_reason_rows: list[tuple[set[str], dict]] = []
+        for result in kb_results:
+            coverage = result.coverage if isinstance(result.coverage, dict) else {}
+            row_codes: set[str] = set()
+            for value in coverage.get("reason_codes") or []:
+                code = internal_reason_map.get(str(value), str(value))
+                if code in allowed and code not in codes:
+                    codes.append(code)
+                if code in allowed:
+                    row_codes.add(code)
+            if row_codes:
+                store_reason_rows.append((row_codes, coverage))
+        # Failing a strict authority match is an outcome, not a cause.  The
+        # independent Store/catalog facts below determine whether the cause is
+        # an absent leaf, a retrieval miss, a mapping failure or a real
+        # governance block.  Never manufacture governance_blocked merely from
+        # authority_consistent=False.
+        del authority_consistent
+        route_auditable = any(
+            source_is_auditable_direct(source) for source in sources
+        )
+        status_metadata = [
+            source
+            for source in sources
+            if source_is_auditable_status_metadata(source)
+        ]
+        if allow_status_metadata:
+            route_auditable = route_auditable or bool(status_metadata)
+            if status_metadata and not any(
+                source_has_determinate_status_metadata(source)
+                for source in status_metadata
+            ):
+                codes.append("governance_blocked")
+        if sources and not route_auditable:
+            codes.append("governance_blocked")
+        if (planner_error or reranker_error) and missing_targets:
+            codes.append("planner_or_reranker_error")
+
+        # Store facts and candidate fate describe different layers.  A store
+        # reason may account for one missing target without explaining another
+        # target in the same compound request.  Bind exact Store scope facts
+        # to the targets they actually describe, then classify only the
+        # remaining targets.  This preserves the simple one-target behaviour
+        # while allowing independent multi-cause diagnoses.
+        missing_id_set = {str(value) for value in missing_target_ids if str(value)}
+        missing_label_set = {str(value) for value in missing_targets if str(value)}
+        active_targets = tuple(
+            target
+            for target in evidence_targets
+            if target.required
+            and (
+                (missing_id_set and target.target_id in missing_id_set)
+                or (not missing_id_set and target.target in missing_label_set)
+            )
+        )
+
+        def reference_key(value: object) -> tuple[str, str, str, str]:
+            raw = value if isinstance(value, dict) else {}
+            return (
+                normalize_document_number(raw.get("standard_no")),
+                normalize_clause_no(raw.get("clause_no")),
+                str(raw.get("document_id") or "").strip(),
+                re.sub(r"\s+", "", str(raw.get("section_path") or "")),
+            )
+
+        target_reference_keys = {
+            target.target_id: {
+                reference_key(reference.to_payload())
+                for reference in target.required_refs
+            }
+            for target in active_targets
+        }
+        accounted_target_ids: set[str] = set()
+        terminal_store_codes = {
+            "snapshot_document_absent",
+            "snapshot_clause_absent",
+            "structure_incomplete",
+            "governance_blocked",
+            "planner_or_reranker_error",
+            "knowledge_service_unavailable",
+        }
+        for row_codes, coverage in store_reason_rows:
+            relevant_codes = row_codes.intersection(terminal_store_codes)
+            if not relevant_codes:
+                continue
+            query_plan = coverage.get("query_plan")
+            query_plan = query_plan if isinstance(query_plan, dict) else {}
+            scope = query_plan.get("scope")
+            scope = scope if isinstance(scope, dict) else {}
+            scoped_reference_values: list[object] = []
+            if "snapshot_clause_absent" in relevant_codes:
+                scoped_reference_values.extend(
+                    scope.get("missing_authority_refs") or []
+                )
+            if "governance_blocked" in relevant_codes:
+                scoped_reference_values.extend(
+                    scope.get("blocked_authority_refs") or []
+                )
+            scoped_reference_keys = {
+                reference_key(value)
+                for value in scoped_reference_values
+                if isinstance(value, dict)
+            }
+            if scoped_reference_keys:
+                accounted_target_ids.update(
+                    target.target_id
+                    for target in active_targets
+                    if target_reference_keys.get(target.target_id, set()).intersection(
+                        scoped_reference_keys
+                    )
+                )
+            branch = str(query_plan.get("retrieval_branch") or "")
+            if branch == "status_metadata":
+                accounted_target_ids.update(
+                    target.target_id
+                    for target in active_targets
+                    if target.coverage_binding == "status_metadata"
+                )
+            if "structure_incomplete" in relevant_codes:
+                accounted_target_ids.update(
+                    target.target_id
+                    for target in active_targets
+                    if target.coverage_binding == "document_structure"
+                )
+            # Synthetic/legacy Knowledge clients may expose only a reason code
+            # and no scope trace.  The fact is still unambiguous when exactly
+            # one required target is missing; never extrapolate it to several.
+            if len(active_targets) == 1 and not accounted_target_ids:
+                accounted_target_ids.add(active_targets[0].target_id)
+
+        fate_targets = tuple(
+            target
+            for target in active_targets
+            if target.target_id not in accounted_target_ids
+        )
+        target_fate = (
+            classify_uncovered_target_fate(
+                fate_targets,
+                sources,
+                merged_hits,
+                missing_target_ids=tuple(target.target_id for target in fate_targets),
+                missing_labels=tuple(target.target for target in fate_targets),
+            )
+            if fate_targets
+            else None
+        )
+        if target_fate is not None and target_fate.governance_blocked:
+            codes.append("governance_blocked")
+        if missing_targets and target_fate is not None:
+            if target_fate.target_mapping_failure:
+                codes.append("target_mapping_failure")
+            if target_fate.retrieval_miss:
+                codes.append("retrieval_miss")
+            if (
+                not target_fate.target_mapping_failure
+                and not target_fate.retrieval_miss
+                and not target_fate.governance_blocked
+            ):
+                codes.append("retrieval_miss")
+        elif missing_targets and not codes:
+            codes.append("retrieval_miss")
+        return list(dict.fromkeys(code for code in codes if code in allowed))
+
+    @staticmethod
+    def _recommended_action(
+        *,
+        reason_codes: list[str],
+        plan: QueryPlan,
+        manual_review_required: bool,
+        document_structure: DocumentStructureResult | None,
+    ) -> RecommendedAction | None:
+        public_codes = [
+            code
+            for code in reason_codes
+            if code
+            in {
+                "snapshot_document_absent",
+                "snapshot_clause_absent",
+                "retrieval_miss",
+                "target_mapping_failure",
+                "structure_incomplete",
+                "governance_blocked",
+                "planner_or_reranker_error",
+                "knowledge_service_unavailable",
+                "decision_integrity_error",
+                "exhaustive_research_required",
+            }
+        ]
+        if manual_review_required:
+            return RecommendedAction(
+                code="manual_review",
+                method="manual_review",
+                reason_codes=public_codes,
+                message="现行规范的等价性或冲突尚不能自动裁决，请保留两侧证据并转人工复核。",
+                blocking=True,
+            )
+        codes = set(reason_codes)
+        if "decision_integrity_error" in codes:
+            return RecommendedAction(
+                code="retry_planning_or_reranking",
+                method="retry_current_request",
+                reason_codes=public_codes,
+                message="知识快照或确定性决策身份不完整、版本不受支持或相互冲突，请修复生产者合同后安全重试。",
+                blocking=True,
+            )
+        if "snapshot_document_absent" in codes or "snapshot_clause_absent" in codes:
+            return RecommendedAction(
+                code="supplement_snapshot",
+                method="knowledge_governance",
+                reason_codes=public_codes,
+                message="请先补充或核验当前知识快照中的目标文件、条款及其治理状态。",
+                blocking=True,
+            )
+        if "structure_incomplete" in codes:
+            return RecommendedAction(
+                code="repair_document_structure",
+                method="deterministic_structure_lookup",
+                reason_codes=public_codes,
+                message="请修复或重新执行受治理的单文档结构枚举，不能用普通相关性检索补齐缺失节点。",
+                blocking=True,
+            )
+        if "governance_blocked" in codes:
+            return RecommendedAction(
+                code="resolve_governance",
+                method="knowledge_governance",
+                reason_codes=public_codes,
+                message="来源现行性、正文访问或服务准入状态未通过，请先完成知识治理复核。",
+                blocking=True,
+            )
+        if "planner_or_reranker_error" in codes:
+            return RecommendedAction(
+                code="retry_planning_or_reranking",
+                method="retry_current_request",
+                reason_codes=public_codes,
+                message="查询规划、证据映射或确定性决策完整性失败，建议在同一知识快照下安全重试。",
+                blocking=True,
+            )
+        if "exhaustive_research_required" in codes or (
+            plan.intent == "related_documents"
+            and plan.exhaustive_search
+            and not (document_structure and document_structure.complete)
+        ):
+            return RecommendedAction(
+                code="async_research",
+                method="async_research",
+                reason_codes=public_codes,
+                message="该问题要求穷举全库材料，建议创建异步研究任务并等待完整性审查。",
+                endpoint="/api/research/tasks",
+                blocking=True,
+            )
+        if codes & {"retrieval_miss", "target_mapping_failure", "knowledge_service_unavailable"}:
+            return RecommendedAction(
+                code="repair_retrieval_or_mapping",
+                method="retry_current_request",
+                reason_codes=public_codes,
+                message="目标文件可能已入库，但召回、映射或知识服务未形成完整证据，请检查检索trace后重试。",
+                blocking=True,
+            )
+        return None
 
     @staticmethod
     def _t092_knowledge_integrity_error(
@@ -1588,10 +3189,19 @@ class MiningQAAgent:
     def _evidence_bundle_from_response(
         response: AskResponse,
         *,
+        request_id: str,
+        trace_id: str,
         original_question: str,
         retrieval_question: str,
         evidence_targets: list[str] | None = None,
         missing_evidence: list[str] | None = None,
+        target_coverage: list | None = None,
+        evidence_relations: list[EvidenceRelation] | None = None,
+        applied_filters: EvidenceAppliedFilters | None = None,
+        document_structure: DocumentStructureResult | None = None,
+        norm_comparison_status: NormComparisonStatus = "not_applicable",
+        manual_review_required: bool = False,
+        recommended_action: RecommendedAction | None = None,
     ) -> EvidenceBundleResponse:
         status_map = {
             "answered": "ready",
@@ -1601,7 +3211,8 @@ class MiningQAAgent:
             "queued_for_enrichment": "insufficient_evidence",
         }
         return EvidenceBundleResponse(
-            request_id=response.request_id,
+            request_id=request_id,
+            trace_id=trace_id,
             session_id=response.session_id,
             question=original_question,
             retrieval_question=retrieval_question,
@@ -1614,6 +3225,15 @@ class MiningQAAgent:
             query_classification=response.query_classification,
             evidence_targets=evidence_targets or [],
             missing_evidence=missing_evidence or [],
+            target_coverage=target_coverage or [],
+            evidence_relations=evidence_relations or [],
+            reason_codes=response.reason_codes,
+            knowledge_snapshot=response.knowledge_snapshot,
+            applied_filters=applied_filters,
+            document_structure=document_structure,
+            norm_comparison_status=norm_comparison_status,
+            manual_review_required=manual_review_required,
+            recommended_action=recommended_action or response.recommended_action,
             clarification=response.clarification,
             quota=response.quota,
             quota_cost=(
@@ -1630,19 +3250,99 @@ class MiningQAAgent:
         plan: QueryPlan | None,
         response: AskResponse | EvidenceBundleResponse,
         details: dict,
+        *,
+        request_id: str | None = None,
     ) -> None:
+        response.trace_id = trace_id
+        if request_id:
+            response.request_id = request_id
+        domain_gate = getattr(self, "domain_gate", None) or DomainGate()
+        gate_decision = domain_gate.check(question)
         self.trace.write(
             {
                 "trace_id": trace_id,
+                "request_id": response.request_id,
                 "session_id": response.session_id,
                 "question": question,
                 "plan": plan.to_payload() if plan else None,
+                "gate_decision": {
+                    "static_domain_gate": {
+                        "version": getattr(gate_decision, "version", None),
+                        "in_scope": gate_decision.in_scope,
+                        "reason": gate_decision.reason,
+                        "matched_terms": list(gate_decision.matched_terms),
+                    },
+                    "classification_version": (
+                        plan.classification.version
+                        if plan and plan.classification
+                        else None
+                    ),
+                },
                 "status": response.status,
                 "confidence": response.confidence,
+                "reason_codes": list(response.reason_codes),
+                "knowledge_snapshot": (
+                    response.knowledge_snapshot.model_dump(mode="json")
+                    if response.knowledge_snapshot
+                    else None
+                ),
+                "target_coverage": (
+                    [
+                        item.model_dump(mode="json")
+                        for item in response.target_coverage
+                    ]
+                    if isinstance(response, EvidenceBundleResponse)
+                    else []
+                ),
+                "norm_comparison_status": (
+                    response.norm_comparison_status
+                    if isinstance(response, EvidenceBundleResponse)
+                    else "not_applicable"
+                ),
+                "manual_review_required": (
+                    response.manual_review_required
+                    if isinstance(response, EvidenceBundleResponse)
+                    else False
+                ),
+                "applied_filters": (
+                    response.applied_filters.model_dump(mode="json")
+                    if isinstance(response, EvidenceBundleResponse)
+                    and response.applied_filters is not None
+                    else None
+                ),
+                "evidence_relations": (
+                    [
+                        relation.model_dump(mode="json")
+                        for relation in response.evidence_relations
+                    ]
+                    if isinstance(response, EvidenceBundleResponse)
+                    else []
+                ),
+                "recommended_action": (
+                    response.recommended_action.model_dump(mode="json")
+                    if isinstance(response, EvidenceBundleResponse)
+                    and response.recommended_action is not None
+                    else None
+                ),
+                "document_structure": (
+                    {
+                        "document_id": response.document_structure.document_id,
+                        "parent": response.document_structure.parent,
+                        "complete": response.document_structure.complete,
+                        "item_count": len(response.document_structure.items),
+                        "anomalies": response.document_structure.anomalies,
+                    }
+                    if isinstance(response, EvidenceBundleResponse)
+                    and response.document_structure is not None
+                    else None
+                ),
                 "retrieval": response.retrieval.model_dump(mode="json"),
                 "selected_sources": [
                     {
                         "standard_no": source.standard_no,
+                        "document_id": source.document_id,
+                        "retrieval_unit_id": source.retrieval_unit_id,
+                        "content_unit_ids": list(source.content_unit_ids),
                         "title": source.title,
                         "clause": source.chapter,
                         "score": source.score,
@@ -1696,7 +3396,19 @@ class MiningQAAgent:
             ).issubset(matched)
             return found, found
         if effective_plan.intent == "standard_selection":
-            found = bool(sources)
+            if (
+                effective_plan.classification is not None
+                and effective_plan.classification.primary_intent
+                == "status_verification"
+            ):
+                # Status metadata can make a status question answerable, but
+                # it is never standard-body clause evidence.
+                found = any(
+                    source_has_determinate_status_metadata(source)
+                    for source in sources
+                )
+                return found, False
+            found = any(source_is_auditable_direct(source) for source in sources)
             return found, found
 
         if effective_plan.intent == "exploration_to_mining_eligibility":
@@ -2007,6 +3719,26 @@ class MiningQAAgent:
         if not hits:
             return []
         effective_plan = plan or understand_query(question)
+        if effective_plan.intent == "document_structure_lookup":
+            selected: list[dict] = []
+            seen: set[tuple[str, str]] = set()
+            for hit in hits:
+                if "document_structure" not in (hit.get("hit_type") or []):
+                    continue
+                identity = (
+                    str(hit.get("document_id") or ""),
+                    str(
+                        hit.get("retrieval_unit_id")
+                        or hit.get("unit_id")
+                        or hit.get("chunk_id")
+                        or ""
+                    ),
+                )
+                if not all(identity) or identity in seen:
+                    continue
+                seen.add(identity)
+                selected.append(hit)
+            return selected
         # Catalog hits answer only a genuine standard-selection request. For
         # clause, table, materials and authority questions they are metadata
         # hints, not evidence; otherwise a synthetic 0.99 catalog score can
@@ -4019,7 +5751,14 @@ class MiningQAAgent:
                 status = source.effective_status or "unverified"
                 label = {
                     "current": "现行有效",
+                    "effective": "现行有效",
+                    "现行": "现行有效",
+                    "有效": "现行有效",
                     "repealed": "已废止或失效",
+                    "expired": "已失效",
+                    "superseded": "已被替代",
+                    "废止": "已废止或失效",
+                    "失效": "已失效",
                     "governance_conflict": "时效状态存在冲突，待人工复核",
                     "unverified": "尚未完成官方时效核验",
                 }.get(status, status)
@@ -4292,13 +6031,27 @@ class MiningQAAgent:
         routes = hit.get("hit_type") or hit.get("retrieval_routes") or []
         if isinstance(routes, str):
             routes = [routes]
+        retrieval_unit_id = (
+            hit.get("retrieval_unit_id")
+            or hit.get("unit_id")
+            or hit.get("chunk_id")
+        )
+        content_unit_ids = hit.get("source_unit_ids") or hit.get("content_unit_ids") or []
+        if isinstance(content_unit_ids, str):
+            content_unit_ids = [content_unit_ids]
         return Source(
             document_id=hit.get("document_id"),
-            unit_id=hit.get("unit_id") or hit.get("retrieval_unit_id"),
+            # Schema 1.0 exposed the retrieval leaf in unit_id. Keep that
+            # compatibility field while making both locator layers explicit.
+            unit_id=retrieval_unit_id,
+            retrieval_unit_id=retrieval_unit_id,
+            content_unit_ids=[
+                str(value) for value in content_unit_ids if str(value).strip()
+            ],
             chunk_id=hit.get("chunk_id"),
             title=hit.get("title") or "未知文件",
             standard_no=hit.get("standard_no"),
-            chapter=hit.get("clause_no") or hit.get("section_path") or hit.get("chapter"),
+            chapter=hit.get("clause_no") or hit.get("chapter") or hit.get("section_path"),
             page=hit.get("page") or hit.get("page_start"),
             page_end=hit.get("page_end"),
             section_path=hit.get("section_path"),
@@ -4434,15 +6187,40 @@ class MiningQAAgent:
         supported = sum(1 for value in bigrams if value in evidence)
         return supported / len(bigrams) < 0.38
 
-    def _insufficient_answer(self, question: str, notes: list[str]) -> str:
+    def _insufficient_answer(
+        self,
+        question: str,
+        notes: list[str],
+        *,
+        reason_codes: list[str] | None = None,
+        recommended_action: RecommendedAction | None = None,
+    ) -> str:
         details = "\n".join(f"- {note}" for note in notes) if notes else "- 当前没有可用条款级证据。"
+        codes = set(reason_codes or ())
+        if recommended_action is not None:
+            advice = recommended_action.message
+        elif codes & {"snapshot_document_absent", "snapshot_clause_absent"}:
+            advice = "请补充或核验当前知识快照中的目标文件、条款及其治理状态。"
+        elif codes & {
+            "retrieval_miss",
+            "target_mapping_failure",
+            "planner_or_reranker_error",
+            "knowledge_service_unavailable",
+            "decision_integrity_error",
+        }:
+            advice = "请检查本次检索与证据映射记录，并在同一知识快照下安全重试。"
+        elif "structure_incomplete" in codes:
+            advice = "请修复或重新执行受治理的单文档结构枚举。"
+        elif "governance_blocked" in codes:
+            advice = "请先复核来源现行性、正文访问和服务准入状态。"
+        else:
+            advice = "请根据本次不足原因补充可定位、可审计的条款级证据后再作答。"
         return (
             "当前不能给出条款级结论。\n\n"
             f"问题：{question}\n\n"
             "原因：\n"
             f"{details}\n\n"
-            "建议：先确认知识库是否已入库相关标准；如果只找到官方元数据或图片型正文，"
-            "需要补充 OCR/解析后再生成可引用答案。"
+            f"建议：{advice}"
         )
 
     def _evidence_summary_answer(self, sources: list[Source]) -> str:

@@ -65,6 +65,9 @@ class T094V4KnowledgeStore(CleanResilientV4KnowledgeStore):
     to use the already-accepted base-class methods.
     """
 
+    runtime_id = RUNTIME_ID
+    runtime_label = "T094"
+
     def __init__(
         self,
         manifest_path: Path = DEFAULT_RUNTIME_MANIFEST,
@@ -87,7 +90,13 @@ class T094V4KnowledgeStore(CleanResilientV4KnowledgeStore):
         self.mapping_path = resolve_artifact(artifacts["row_mapping"])
         self.concept_families_path = resolve_artifact(artifacts["concept_families"])
 
-        self.rows, self.row_by_id = self.t068.read_rows(self.retrieval_units_path)
+        expected_row_count = int(
+            artifacts["retrieval_units"].get("row_count") or 24_168
+        )
+        self.rows, self.row_by_id = self.t068.read_rows(
+            self.retrieval_units_path,
+            expected_row_count=expected_row_count,
+        )
         self.units = self.t068.t063.load_retrieval_units(self.retrieval_units_path)
         eligible_ids = [
             row["retrieval_unit_id"]
@@ -130,6 +139,11 @@ class T094V4KnowledgeStore(CleanResilientV4KnowledgeStore):
         )
         self.classification_catalog = self.t068.t061.section_catalog(self.rows)[0]
         self.documents = self._load_documents()
+        # Exact authority routing is a structural lookup over the already
+        # governed T094 rows.  Build its immutable in-memory indices once at
+        # startup so clause point-lookups never scan the corpus or invoke
+        # keyword/vector ranking on the request path.
+        self._build_exact_authority_indices()
 
         self.embedding_configuration_error: str | None = None
         if query_embedder is not None:
@@ -149,7 +163,7 @@ class T094V4KnowledgeStore(CleanResilientV4KnowledgeStore):
         if (
             self.manifest.get("schema_version") != RUNTIME_MANIFEST_SCHEMA_VERSION
             or self.manifest.get("status") != "local_shadow_ready"
-            or self.manifest.get("runtime_id") != RUNTIME_ID
+            or self.manifest.get("runtime_id") != self.runtime_id
             or self.manifest.get("algorithm_snapshot_id") != ALGORITHM_SNAPSHOT_ID
         ):
             raise RuntimeError("T094 runtime manifest identity changed")
@@ -235,7 +249,7 @@ class T094V4KnowledgeStore(CleanResilientV4KnowledgeStore):
         value = {
             "status": status,
             "decision_version": T092_DECISION_VERSION,
-            "runtime_id": RUNTIME_ID,
+            "runtime_id": self.runtime_id,
             "decision_status": (
                 self._decision_status(envelope) if envelope is not None else "implicit"
             ),
@@ -277,6 +291,7 @@ class T094V4KnowledgeStore(CleanResilientV4KnowledgeStore):
                 "has_clause_level_evidence": False,
                 "has_page_level_evidence": False,
                 "needs_web_supplement": False,
+                "knowledge_snapshot": self._knowledge_snapshot(),
                 "notes": ["T092技术充分性决策握手校验失败，已安全停止检索。"],
                 "query_plan": {T092_DECISION_HANDSHAKE_KEY: handshake},
                 T092_DECISION_HANDSHAKE_KEY: handshake,
