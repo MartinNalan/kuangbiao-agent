@@ -491,6 +491,18 @@ def _record_target(site_root: str, raw: str) -> str:
     return combined
 
 
+def _is_record_generated_pyc(target: str, *, site_root: str) -> bool:
+    relative = PurePosixPath(target)
+    try:
+        within_site_packages = relative.relative_to(PurePosixPath(site_root))
+    except ValueError:
+        return False
+    return (
+        within_site_packages.parts.count("__pycache__") == 1
+        and _is_generated_pyc(within_site_packages)
+    )
+
+
 def _decode_record_hash(value: str) -> str:
     if not value.startswith("sha256="):
         raise RuntimeDependencyError("distribution RECORD uses a non-SHA256 hash")
@@ -563,11 +575,6 @@ def _read_record(
                     "distribution RECORD row must contain three fields"
                 )
             target = _record_target(site_root, row[0])
-            if target in seen:
-                raise RuntimeDependencyError(
-                    "distribution RECORD contains a duplicate path"
-                )
-            seen.add(target)
             declared_hash = row[1]
             declared_size = row[2]
             if declared_hash:
@@ -579,6 +586,21 @@ def _read_record(
                 raise RuntimeDependencyError(
                     "distribution RECORD size is invalid"
                 )
+            # PEP 3147 bytecode is excluded from the dependency tree and from
+            # distribution ownership below.  Some wheel/install combinations
+            # retain the wheel's exact pyc row and append a second generated
+            # row with an empty hash and size.  Filter those rows before the
+            # duplicate-path gate so this non-authoritative cache bookkeeping
+            # cannot block an otherwise exact environment.  The raw RECORD
+            # SHA-256 remains part of the identity, and every non-pyc path
+            # continues to use strict duplicate rejection.
+            if _is_record_generated_pyc(target, site_root=site_root):
+                continue
+            if target in seen:
+                raise RuntimeDependencyError(
+                    "distribution RECORD contains a duplicate path"
+                )
+            seen.add(target)
             rows.append((target, declared_hash, declared_size))
     except csv.Error as error:
         raise RuntimeDependencyError("distribution RECORD is invalid CSV") from error
@@ -717,8 +739,7 @@ def _collect_once(
             rows = _read_record(record_raw, site_root=site_root)
             recorded_paths: list[str] = []
             for target, declared_hash, declared_size in rows:
-                relative = PurePosixPath(target)
-                if _is_generated_pyc(relative):
+                if _is_record_generated_pyc(target, site_root=site_root):
                     continue
                 if target == record_path:
                     if declared_hash or declared_size:
