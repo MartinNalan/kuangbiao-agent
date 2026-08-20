@@ -12,7 +12,7 @@ from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-ORE_ROOT = Path("/home/nalanmading/My-project/ore_expert")
+ORE_ROOT = PROJECT_ROOT.parent / "geoscience-knowledge-base"
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from mining_qa.knowledge_store import DEFAULT_DB_PATH, connect, official_source, reset_db  # noqa: E402

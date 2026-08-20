@@ -36,7 +36,7 @@ DEFAULT_GOLD = (
     / "evaluation"
     / "fullscan_gold_cases_v1.json"
 )
-DEFAULT_ORE_ROOT = Path("/home/nalanmading/My-project/ore_expert")
+DEFAULT_ORE_ROOT = PROJECT_ROOT.parent / "geoscience-knowledge-base"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "data" / "knowledge_base_v4" / "retrieval_preprocessing_v1"
 SCHEMA_VERSION = "v4-retrieval-preprocessing.v1"
 

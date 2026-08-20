@@ -33,7 +33,7 @@ from mining_qa.v4_source_audit import (  # noqa: E402
 
 DEFAULT_ROOT = PROJECT_ROOT / "data" / "knowledge_base_v4"
 DEFAULT_DB = DEFAULT_ROOT / "db" / "corpus.sqlite"
-DEFAULT_ORE_ROOT = Path("/home/nalanmading/My-project/ore_expert")
+DEFAULT_ORE_ROOT = PROJECT_ROOT.parent / "geoscience-knowledge-base"
 SOURCE_DIR = Path("standard_specification")
 OCR_DIR = Path("knowledge_governance/compilation_paddleocr/pages_json")
 

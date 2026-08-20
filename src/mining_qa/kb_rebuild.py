@@ -29,7 +29,7 @@ from mining_qa.structure_parsing import parse_line_start_heading
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ORE_ROOT = Path("/home/nalanmading/My-project/ore_expert")
+ORE_ROOT = PROJECT_ROOT.parent / "geoscience-knowledge-base"
 DEFAULT_REBUILD_ROOT = PROJECT_ROOT / "data" / "knowledge_base_v4"
 DEFAULT_LEGACY_DB = PROJECT_ROOT / "data" / "knowledge_base" / "db" / "knowledge_base.sqlite"
 STANDARD_SOURCE_DIRS = (
